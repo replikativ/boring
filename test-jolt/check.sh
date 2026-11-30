@@ -19,7 +19,7 @@ artifact="$out/maven/org/replikativ/boring/$version"
 mkdir -p "$artifact" "$out/consumer" "$out/gold"
 cp "target/release/$jar" "$artifact/"
 unzip -p "$artifact/$jar" META-INF/maven/org.replikativ/boring/pom.xml > "$artifact/boring-$version.pom"
-cp test-jolt/canonical_cases.clj test-jolt/indexed_cases.clj test-jolt/record_cases.clj test-jolt/seq_cases.clj "$out/consumer/"
+cp test-jolt/canonical_cases.clj test-jolt/indexed_cases.clj test-jolt/record_cases.clj test-jolt/seq_cases.clj test-jolt/number_cases.clj "$out/consumer/"
 cat > "$out/consumer/deps.edn" <<EDN
 {:paths ["."] :mvn/local-repo "$out/maven"
  :deps {org.replikativ/boring {:mvn/version "$version"}}}
@@ -30,10 +30,12 @@ clojure -Sdeps "$oracle" -M:oracle -m canonical-cases
 clojure -Sdeps "$oracle" -M:oracle -m index-oracle "$out/gold"
 clojure -Sdeps "$oracle" -M:oracle -m record-cases write "$out/gold"
 clojure -Sdeps "$oracle" -M:oracle -m seq-cases write "$out/gold"
+clojure -Sdeps "$oracle" -M:oracle -m number-cases write "$out/gold"
 cd "$out/consumer"
 "$JOLT" -m indexed-cases "$out/gold"
 "$JOLT" -m record-cases read "$out/gold"
 "$JOLT" -m canonical-cases
 "$JOLT" -m seq-cases read "$out/gold"
+"$JOLT" -m number-cases read "$out/gold"
 cd - >/dev/null
 clojure -Sdeps "$oracle" -M:oracle -m seq-cases verify "$out/gold"

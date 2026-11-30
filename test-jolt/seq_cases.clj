@@ -58,10 +58,7 @@
   (let [bs (read-file dir name)
         expected (get counts name)
         in-memory (vec (b/decode-seq bs))]
-    (doseq [opts option-sets
-            ;; A frame that is not last is decoded as data, and its int table is
-            ;; RFC 8746 tag 78, which this Jolt reader does not know yet.
-            :when (not (and (= name "sealed-then-plain.cbor") (= opts {:tolerate-unknown-tags false})))]
+    (doseq [opts option-sets]
       (let [want (get expected opts)
             ;; The JVM's stream reader decodes a sealed footer and so refuses it
             ;; under `{:on-unknown-record :error}`, where its `decode-seq` skips
