@@ -1,6 +1,7 @@
 (ns boring.core
   "Jolt byte-array codec for definite CBOR values and Boring's container index."
-  (:require [boring.plain :as plain]))
+  (:require [boring.frame :as frame]
+            [boring.plain :as plain]))
 
 (defn tag-registry [] {:writers {} :readers {} :records {}})
 
@@ -41,3 +42,116 @@
   ([bs] (plain/decode bs))
   ([bs opts]
    (binding [plain/*registry* (:registry opts)] (plain/decode-with-options bs (dissoc opts :registry)))))
+
+;; ## Streams and sequences
+;;
+;; The JVM names, for callers that share code with it. Encoding stages the whole
+;; value before writing, so on Jolt `write-to!` is all-or-nothing and its memory
+;; is the size of the encoding, not the writer's buffer.
+
+(deftype Writer [opts])
+
+(defn writer
+  "A writer carrying `opts` for `write-to!`. `initial-size` is accepted for the
+  JVM signature and must be a non-negative integer; Jolt does not buffer in
+  chunks, so it sizes nothing. The options are checked here against what this
+  codec supports, as the JVM checks them when it resolves them."
+  ([] (writer 256))
+  ([initial-size] (writer initial-size nil))
+  ([initial-size opts]
+   (when-not (and (integer? initial-size) (not (neg? initial-size)))
+     (throw (ex-info "Expected a non-negative integer initial size; options go in the second argument"
+                     {:initial-size initial-size})))
+   (encode nil opts)
+   (Writer. opts)))
+
+(defn- write-bytes! [^java.io.OutputStream out ^bytes bs]
+  (.write out bs 0 (alength bs))
+  (alength bs))
+
+(defn write-to!
+  "Encode `v` and write its bytes to `out`. Returns the byte count. The 3-arity
+  uses the writer's options; options passed to the 4-arity replace them."
+  ([w v out]
+   (when-not (instance? Writer w)
+     (throw (ex-info "Expected a writer from boring.core/writer" {:writer (type w)})))
+   (write-bytes! out (encode v (.-opts ^Writer w))))
+  ([w v out opts]
+   (when-not (instance? Writer w)
+     (throw (ex-info "Expected a writer from boring.core/writer" {:writer (type w)})))
+   (write-bytes! out (encode v opts))))
+
+(defn- decode-at [bs start size opts]
+  (binding [plain/*registry* (:registry opts)]
+    (plain/decode-item bs start size (dissoc opts :registry))))
+
+(defn- seq-options
+  "Sequence readers take `:chunk-size` as the JVM's do. `decode-seq` has no
+  use for it and ignores it there too."
+  [opts]
+  (let [chunk (get opts :chunk-size 65536)]
+    (when-not (and (integer? chunk) (<= 1 chunk Integer/MAX_VALUE))
+      (throw (ex-info "Expected a positive :chunk-size" {:type :boring/invalid-option :chunk-size chunk})))
+    [chunk (dissoc opts :chunk-size)]))
+
+(defn decode-seq
+  "Lazily decode consecutive top-level CBOR items from `bs`.
+
+  A sealed sequence's trailing index frame is not an item. The file's own
+  back-pointer locates it without decoding it, and decoding stops when an item
+  would begin there. Failing that, a final item shaped as that frame and
+  pointing at its own offset is dropped. A frame anywhere else is data."
+  ([bs] (decode-seq bs nil))
+  ([bs opts]
+   (let [[_ opts] (seq-options opts)
+         footer (frame/footer-start bs)
+         size (alength bs)]
+     ((fn step [start]
+        (lazy-seq
+         (when (and (< start size) (not= start footer))
+           (let [[v end] (decode-at bs start size opts)]
+             (when-not (and (= end size) (frame/index-frame? v start))
+               (cons v (step end)))))))
+      0))))
+
+(defn- footer-item?
+  "Whether `bs`, the item that began at stream offset `start`, is a sealed
+  sequence's index frame by its bytes alone: the frame prefix, and a final
+  8-byte back-pointer naming `start`. The same test `decode-seq` applies to a
+  whole array, so the frame is skipped without decoding it under the caller's
+  budgets or tag policy."
+  [^bytes bs start]
+  (let [n (alength bs)]
+    (and (frame/prefix-at? bs 0)
+         (>= n 9)
+         (= 0x48 (bit-and 255 (aget bs (- n 9))))
+         (= start (reduce (fn [acc i] (bit-or (bit-shift-left acc 8) (bit-and 255 (aget bs i))))
+                          0 (range (- n 8) n))))))
+
+(defn decode-seq-from
+  "Lazily decode a CBOR sequence from an `InputStream`, one item at a time, so
+  memory is bounded by the largest item rather than by the stream.
+
+  `:chunk-size` (default 64 KiB) is the read-ahead buffer. The stream is read
+  past the item being decoded, as on the JVM; the caller owns it and closes it.
+  Nothing is read for an item until that item is asked for, except that an
+  item carrying the index-frame prefix looks one byte ahead to see whether it
+  is the last. A final item that is the sealed sequence's footer, by the same
+  byte test `decode-seq` uses, is skipped without being decoded."
+  ([in] (decode-seq-from in nil))
+  ([in opts]
+   (let [[chunk opts] (seq-options opts)
+         in (java.io.BufferedInputStream. ^java.io.InputStream in (int chunk))]
+     ((fn step [start head]
+        (lazy-seq
+         (let [head (if (some? head) head (.read in))]
+           (when-not (neg? head)
+             (let [bs (plain/read-item-bytes in head)
+                   next-start (+ start (alength bs))
+                   ;; Only a frame-shaped item needs to know whether it is last.
+                   after (when (frame/prefix-at? bs 0) (.read in))]
+               (when-not (and (some? after) (neg? after) (footer-item? bs start))
+                 (let [v (first (decode-at bs 0 (alength bs) opts))]
+                   (when-not (and (some? after) (neg? after) (frame/index-frame? v start))
+                     (cons v (step next-start after))))))))))
+      0 nil))))
