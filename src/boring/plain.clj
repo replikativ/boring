@@ -102,6 +102,12 @@
           (emit! out (invoke-handler "tag writer" tag writer v))))
     (cond
       (data/tagged-value? v) (do (head! out 6 (:tag v)) (emit! out (:value v)))
+      ;; A frame decoded with a non-map payload, written back as it came.
+      (tagged-literal? v) (do (head! out 6 27)
+                              (head! out 4 2)
+                              (when *items* (vswap! *items* inc))
+                              (emit! out (str (:tag v)))
+                              (emit! out (:form v)))
       (or (data/unknown-record? v) (record? v))
       (let [name (if (data/unknown-record? v) (data/record-type v) (data/record-type-name v))
             fields (if (data/unknown-record? v) (data/record-fields v) v)]
@@ -246,7 +252,7 @@
                    (integer? max-items) (<= 0 max-items Long/MAX_VALUE))
       (throw (ex-info "Unsupported decoding options" {:options opts})))
     (letfn [(octet []
-              (when (>= @pos size) (throw (ex-info "Truncated CBOR" {:offset @pos})))
+              (when (>= @pos size) (throw (ex-info "Truncated CBOR" {:type :boring/truncated-input :offset @pos})))
               (let [v (bit-and 255 (aget bs @pos))] (vswap! pos inc) v))
             (arg [n]
               (if (< n 24) n
@@ -261,21 +267,21 @@
                             (recur (dec left) next)))))))
             (item [depth]
               (when (and budget (neg? (vswap! budget dec)))
-                (throw (ex-info "CBOR item limit" {:max-items max-items})))
-              (when (> depth limit) (throw (ex-info "CBOR nesting limit" {:offset @pos})))
+                (throw (ex-info "CBOR item limit" {:type :boring/max-items-exceeded :max-items max-items})))
+              (when (> depth limit) (throw (ex-info "CBOR nesting limit" {:type :boring/max-depth-exceeded :max-depth limit :offset @pos})))
               (let [h (octet) major (quot h 32)
                     n (if (= major 7) (mod h 32) (arg (mod h 32)))
                     child #(item (inc depth))]
                 (case major
                   0 n
                   1 (bit-not n)
-                  2 (do (when (> n (- size @pos)) (throw (ex-info "Truncated byte string" {:offset @pos})))
+                  2 (do (when (> n (- size @pos)) (throw (ex-info "Truncated byte string" {:type :boring/truncated-input :offset @pos})))
                         (let [raw (java.util.Arrays/copyOfRange bs @pos (+ @pos n))]
                           (vswap! pos + n)
                           (when (and @refs (>= n (packing/min-len-for-index (count @refs))))
                             (vswap! refs conj raw))
                           raw))
-                  3 (do (when (> n (- size @pos)) (throw (ex-info "Truncated text" {:offset @pos})))
+                  3 (do (when (> n (- size @pos)) (throw (ex-info "Truncated text" {:type :boring/truncated-input :offset @pos})))
                         (let [raw (byte-array (repeatedly n #(unchecked-byte (octet))))
                               text (String. ^bytes raw "UTF-8")]
                           (when-not (= (seq raw) (seq (.getBytes ^String text "UTF-8")))
@@ -343,10 +349,11 @@
         [v @pos]))))
 
 (defn decode-with-options [bs opts]
-  (let [footer (frame/footer-start bs)
-        size (if (neg? footer) (alength bs) footer)
-        [v end] (decode-item bs 0 size opts)]
-    (when (< end size) (throw (ex-info "Trailing CBOR data" {:offset end})))
+  ;; The footer ends the data only where an item would begin, as on the JVM: an
+  ;; item that runs across a position the footer gate names is read whole.
+  (let [[v end] (decode-item bs 0 (alength bs) opts)]
+    (when-not (or (= end (alength bs)) (= end (frame/footer-start bs)))
+      (throw (ex-info "Trailing CBOR data" {:offset end})))
     v))
 
 (defn decode [bs] (decode-with-options bs {}))
@@ -422,7 +429,7 @@
 
 (defn read-item-bytes
   "Copy exactly one CBOR item from `in`, whose first byte `head` the caller has
-  already read, and return the item's bytes.
+  already read, and return the item's bytes. Nesting is capped at 128 levels.
 
   This walks the item's structure without building any value, so a stream can
   be decoded one item at a time: memory is bounded by the largest item rather
@@ -430,8 +437,10 @@
   a byte or text string is copied in pieces, so a forged length fails as a
   truncation instead of allocating what it claims. Indefinite lengths are
   refused, as `decode` refuses them."
-  [^java.io.InputStream in head opts]
-  (let [limit (check-depth (get opts :max-depth 128))
+  [^java.io.InputStream in head]
+  ;; Only the recursion cap: the caller's `:max-depth` and `:max-items` are the
+  ;; decoder's to apply, after the item is known not to be the footer.
+  (let [limit 128
         out (ByteArrayOutputStream.)
         buf (byte-array 8192)
         truncated #(ex-info "Truncated CBOR" {:type :boring/truncated-input})]
@@ -463,7 +472,7 @@
                   (item (u8) depth)
                   (recur (dec left)))))
             (item [h depth]
-              (when (> depth limit) (throw (ex-info "CBOR nesting limit" {})))
+              (when (> depth limit) (throw (ex-info "CBOR nesting limit" {:type :boring/max-depth-exceeded :max-depth limit})))
               (let [major (quot h 32) ai (mod h 32)]
                 (case major
                   (0 1) (arg ai)
