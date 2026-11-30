@@ -5,7 +5,8 @@
             [boring.index-packing :as packing]
             [boring.frame :as frame])
   (:import [java.io ByteArrayOutputStream]
-           [java.nio ByteBuffer]
+           [java.math BigDecimal]
+           [java.nio ByteBuffer ByteOrder]
            [java.time Instant]
            [java.util Date UUID]))
 
@@ -41,6 +42,8 @@
 (def ^:dynamic *registry* nil)
 (def ^:dynamic *seqs* true)
 (def ^:dynamic *incl-metadata?* true)
+;; `:archival`: map keys and set elements in the byte order of their encodings.
+(def ^:dynamic *sorted?* false)
 (def ^:dynamic ^:private *tag-depth* 0)
 
 (defn- invoke-handler [kind id f arg]
@@ -48,6 +51,83 @@
        (catch Exception e
          (throw (ex-info (str "Boring " kind " failed")
                          {:type :boring/handler-failed :handler kind :id id} e)))))
+
+;; ## Numbers beyond the long range, and floating point
+;;
+;; The JVM's wire forms, byte for byte: RFC 8949 bignums (tags 2/3), decimal
+;; fractions (tag 4, `[exponent mantissa]`), rationals (tag 30), floats at the
+;; width the value has (`fa`/`fb`), and RFC 8746 little-endian typed arrays
+;; (int, long, float and double: tags 78, 79, 85 and 86).
+;;
+;; Jolt keeps a bigint in the long range as a Long, so a `5N` written by Jolt
+;; is the integer 5, not tag 2. Reading tag 2 gives the same Long back.
+
+(defn- magnitude-bytes
+  "Minimal big-endian bytes of the non-negative integer `n`, at least one."
+  ^bytes [n]
+  (loop [n n acc ()]
+    (let [acc (conj acc (unchecked-byte (rem n 256)))
+          n (quot n 256)]
+      (if (zero? n) (byte-array acc) (recur n acc)))))
+
+(defn- bytes->magnitude [^bytes bs]
+  (reduce (fn [acc b] (+' (*' acc 256) (bit-and 255 b))) 0 bs))
+
+(defn- write-bits! [^ByteArrayOutputStream out bits width]
+  (loop [shift (* 8 (dec width))]
+    (when (>= shift 0)
+      (.write out (int (bit-and 255 (unsigned-bit-shift-right bits shift))))
+      (recur (- shift 8)))))
+
+(defn- half->float
+  "An IEEE half as the Float of the same value, as the JVM decodes it. Widening
+  is exact: normals, infinities and NaNs move their bits, subnormals are small
+  multiples of 2^-24."
+  [bits]
+  (let [sign (bit-shift-left (bit-and bits 0x8000) 16)
+        e (bit-and (bit-shift-right bits 10) 0x1f)
+        m (bit-and bits 0x3ff)]
+    (cond
+      (and (zero? e) (zero? m)) (Float/intBitsToFloat (unchecked-int sign))
+      (zero? e) (unchecked-float (* (if (zero? sign) 1.0 -1.0) m (Math/pow 2 -24)))
+      ;; Every half NaN reads as the standard NaN with its sign, as on the JVM.
+      (and (= e 31) (pos? m)) (Float/intBitsToFloat (unchecked-int (bit-or sign 0x7fc00000)))
+      :else (Float/intBitsToFloat
+             (unchecked-int (bit-or sign
+                                    (bit-shift-left (if (= e 31) 255 (+ e 112)) 23)
+                                    (bit-shift-left m 13)))))))
+
+(def ^:private int-array-class (Class/forName "[I"))
+(def ^:private long-array-class (Class/forName "[J"))
+(def ^:private float-array-class (Class/forName "[F"))
+(def ^:private double-array-class (Class/forName "[D"))
+
+(defn- typed-array-bytes ^bytes [a width put!]
+  (let [n (alength a)
+        bb (.order (ByteBuffer/allocate (* width n)) ByteOrder/LITTLE_ENDIAN)]
+    (dotimes [i n] (put! bb (aget a i)))
+    (.array bb)))
+
+(defn- typed-array [tag v width make read-element]
+  (when-not (and (bytes? v) (zero? (rem (alength v) width)))
+    (throw (ex-info "Typed array content must be a byte string of whole elements"
+                    {:type :boring/bad-tag-content :tag tag})))
+  (let [n (quot (alength v) width)
+        bb (.order (ByteBuffer/wrap v) ByteOrder/LITTLE_ENDIAN)
+        a (make n)]
+    (dotimes [i n] (aset a i (read-element bb)))
+    a))
+
+(defn- bigdec-of [v]
+  (when-not (and (vector? v) (= 2 (count v)) (every? integer? v))
+    (throw (ex-info "Tag 4 content must be [exponent mantissa] integers"
+                    {:type :boring/bad-tag-content :tag 4})))
+  (let [[e m] v]
+    (when-not (<= Integer/MIN_VALUE (- e) Integer/MAX_VALUE)
+      (throw (ex-info "Tag 4 exponent outside the BigDecimal scale range"
+                      {:type :boring/bad-tag-content :tag 4})))
+    ;; The string constructor: Jolt's (BigInteger, int) constructor drops the scale.
+    (BigDecimal. (str m "E" e))))
 
 (declare emit!)
 
@@ -69,7 +149,34 @@
               seen))
           #{} xs))
 
+(declare compare-wire unsorted-container!)
+
+(defn- encoded ^bytes [v]
+  (let [o (ByteArrayOutputStream.)] (emit! o v) (.toByteArray o)))
+
+(defn- sorted-container!
+  "A map or set with its keys or elements in the byte order of their encodings,
+  as `:archival` writes them on the JVM. Two that encode alike are duplicates."
+  [out v]
+  (let [m? (map? v)
+        entries (sort-by first compare-wire
+                         (if m? (map (fn [[k x]] [(encoded k) x]) v) (map (fn [x] [(encoded x)]) v)))]
+    (head! out (if m? 5 4) (count v))
+    (reduce (fn [prev [k x]]
+              (when (and prev (zero? (compare-wire prev k)))
+                (throw (ex-info "Duplicate map key or set element after encoding"
+                                {:type :boring/canonical-duplicate})))
+              (.write ^ByteArrayOutputStream out ^bytes k)
+              (when m? (emit! out x))
+              k)
+            nil entries)))
+
 (defn- container! [out v]
+  (if (and *sorted?* (or (map? v) (set? v)))
+    (sorted-container! out v)
+    (unsorted-container! out v)))
+
+(defn- unsorted-container! [out v]
   (let [m? (map? v) n (count v)
         collect? (and *nodes* (>= n (:min @*nodes*)) (or m? (> n (:stride @*nodes*))))
         start (when collect? (.size ^ByteArrayOutputStream out))
@@ -91,10 +198,39 @@
         (when (and collect? (pos? n))
           (vswap! *nodes* update :candidates conj [start m? slots (quot walk n)]))))))
 
+(defn- bignum!
+  "An integer as RFC 8949 tag 2 or 3 over its minimal magnitude bytes."
+  [out v]
+  (head! out 6 (if (neg? v) 3 2))
+  (when *items* (vswap! *items* inc))
+  (bytes! out (magnitude-bytes (if (neg? v) (-' -1 v) v))))
+
+(defn- emit-int! [out v]
+  (let [v (long v)] (head! out (if (neg? v) 1 0) (if (neg? v) (bit-not v) v))))
+
+(defn- bit-length
+  "As BigInteger.bitLength: bits in the minimal two's-complement form, sign excluded."
+  [v]
+  (loop [m (if (neg? v) (-' -1 v) v) n 0]
+    (if (zero? m) n (recur (quot m 2) (inc n)))))
+
+(defn- compact-integer!
+  "A ratio part as the JVM writes it: an integer below 63 bits, an 8-byte
+  unsigned or negative integer while its magnitude fits 64 bits, else a bignum."
+  [out v]
+  (cond
+    (< (bit-length v) 63) (emit-int! out v)
+    (< (if (neg? v) (-' -1 v) v) 18446744073709551616N)
+    (let [m (if (neg? v) (-' -1 v) v)]
+      (.write ^ByteArrayOutputStream out (int (if (neg? v) 0x3b 0x1b)))
+      (write-bits! out (unchecked-long m) 8))
+    :else (bignum! out v)))
+
 (defn- emit-body! [out v]
   (when *items* (vswap! *items* inc))
   (if-let [{:keys [tag writer]} (when (and *registry* (some? v)
-                                           (not (or (integer? v) (string? v) (keyword? v) (boolean? v))))
+                                           (not (or (and (integer? v) (<= Long/MIN_VALUE v Long/MAX_VALUE))
+                                                    (string? v) (keyword? v) (boolean? v))))
                                   (get-in *registry* [:writers (type v)]))]
     (do (when (>= *tag-depth* 128) (throw (ex-info "Recursive tag writer" {:tag tag})))
         (head! out 6 tag)
@@ -120,7 +256,44 @@
       (nil? v) (.write ^ByteArrayOutputStream out 246)
       (boolean? v) (.write ^ByteArrayOutputStream out (if v 245 244))
       (and (integer? v) (<= Long/MIN_VALUE v Long/MAX_VALUE))
-      (head! out (if (neg? v) 1 0) (if (neg? v) (bit-not v) v))
+      ;; `long`: a decimal's mantissa is a BigInteger on the JVM, whatever its size.
+      (let [v (long v)] (head! out (if (neg? v) 1 0) (if (neg? v) (bit-not v) v)))
+      ;; Raw bits, as the JVM writes them: a NaN keeps its sign and payload.
+      (instance? Double v) (do (.write ^ByteArrayOutputStream out 0xfb)
+                               (write-bits! out (Double/doubleToRawLongBits v) 8))
+      (instance? Float v) (do (.write ^ByteArrayOutputStream out 0xfa)
+                              (write-bits! out (Float/floatToRawIntBits v) 4))
+      (integer? v) (bignum! out v)
+      ;; The JVM's own rules for the parts, which are not the top-level rule:
+      ;; a decimal's mantissa is an integer only below 63 bits, a ratio's parts
+      ;; also take the 8-byte unsigned forms.
+      (decimal? v) (let [m (.unscaledValue ^BigDecimal v)]
+                     (head! out 6 4)
+                     (head! out 4 2)
+                     (when *items* (vswap! *items* + 2))
+                     (emit-int! out (- (.scale ^BigDecimal v)))
+                     (if (< (bit-length m) 63) (emit-int! out m) (bignum! out m)))
+      (ratio? v) (do (head! out 6 30)
+                     (head! out 4 2)
+                     (when *items* (vswap! *items* + 2))
+                     (compact-integer! out (numerator v))
+                     (compact-integer! out (denominator v)))
+      (instance? int-array-class v)
+      (do (head! out 6 78)
+          (when *items* (vswap! *items* inc))
+          (bytes! out (typed-array-bytes v 4 #(.putInt ^ByteBuffer %1 (int %2)))))
+      (instance? long-array-class v)
+      (do (head! out 6 79)
+          (when *items* (vswap! *items* inc))
+          (bytes! out (typed-array-bytes v 8 #(.putLong ^ByteBuffer %1 (long %2)))))
+      (instance? float-array-class v)
+      (do (head! out 6 85)
+          (when *items* (vswap! *items* inc))
+          (bytes! out (typed-array-bytes v 4 #(.putFloat ^ByteBuffer %1 (float %2)))))
+      (instance? double-array-class v)
+      (do (head! out 6 86)
+          (when *items* (vswap! *items* inc))
+          (bytes! out (typed-array-bytes v 8 #(.putDouble ^ByteBuffer %1 (double %2)))))
       (string? v) (text! out v)
       (or (keyword? v) (symbol? v)) (do (head! out 6 39) (emit! out (str v)))
       (bytes? v) (bytes! out v)
@@ -254,17 +427,20 @@
     (letfn [(octet []
               (when (>= @pos size) (throw (ex-info "Truncated CBOR" {:type :boring/truncated-input :offset @pos})))
               (let [v (bit-and 255 (aget bs @pos))] (vswap! pos inc) v))
+            (raw [width]
+              (loop [left width, bits 0]
+                (if (zero? left) bits
+                    (recur (dec left) (bit-or (bit-shift-left bits 8) (octet))))))
             (arg [n]
               (if (< n 24) n
                   (let [width (case n 24 1 25 2 26 4 27 8
                                     (throw (ex-info "Unsupported CBOR head" {:n n})))]
+                    ;; Up to 7 bytes stays a long; the eighth may pass 2^63, and
+                    ;; then the value is a bigint, as the JVM reads it.
                     (loop [left width, value 0]
                       (if (zero? left) value
-                          (let [b (octet)
-                                _ (when (> value (quot (- Long/MAX_VALUE b) 256))
-                                    (throw (ex-info "Unsigned argument exceeds signed long" {:offset @pos})))
-                                next (+ (* value 256) b)]
-                            (recur (dec left) next)))))))
+                          (let [b (octet)]
+                            (recur (dec left) (if (= width 8) (+' (*' value 256) b) (+ (* value 256) b)))))))))
             (item [depth]
               (when (and budget (neg? (vswap! budget dec)))
                 (throw (ex-info "CBOR item limit" {:type :boring/max-items-exceeded :max-items max-items})))
@@ -274,7 +450,7 @@
                     child #(item (inc depth))]
                 (case major
                   0 n
-                  1 (bit-not n)
+                  1 (-' -1 n)
                   2 (do (when (> n (- size @pos)) (throw (ex-info "Truncated byte string" {:type :boring/truncated-input :offset @pos})))
                         (let [raw (java.util.Arrays/copyOfRange bs @pos (+ @pos n))]
                           (vswap! pos + n)
@@ -322,6 +498,21 @@
                                        (throw (ex-info "Unknown record" {:name name}))
                                        (data/frame-for name fields)))))
                             0 (Date. (.toEpochMilli (Instant/parse v)))
+                            (2 3) (do (when-not (bytes? v)
+                                        (throw (ex-info "Bignum content must be a byte string"
+                                                        {:type :boring/bad-tag-content :tag n})))
+                                      (let [m (bytes->magnitude v)]
+                                        (if (= n 2) m (-' -1 m))))
+                            4 (bigdec-of v)
+                            30 (do (when-not (and (vector? v) (= 2 (count v)) (every? integer? v)
+                                                  (not (zero? (second v))))
+                                     (throw (ex-info "Tag 30 content must be [numerator nonzero-denominator]"
+                                                     {:type :boring/bad-tag-content :tag 30})))
+                                   (/ (first v) (second v)))
+                            78 (typed-array 78 v 4 int-array #(.getInt ^ByteBuffer %))
+                            79 (typed-array 79 v 8 long-array #(.getLong ^ByteBuffer %))
+                            85 (typed-array 85 v 4 float-array #(.getFloat ^ByteBuffer %))
+                            86 (typed-array 86 v 8 double-array #(.getDouble ^ByteBuffer %))
                             25 (if (and @refs (integer? v) (<= 0 v) (< v (count @refs)))
                                  (nth @refs v) (throw (ex-info "Invalid string reference" {:index v})))
                             37 (do (when-not (and (bytes? v) (= 16 (alength v)))
@@ -343,7 +534,12 @@
                             (if (get opts :tolerate-unknown-tags true)
                               (data/tagged-value n v)
                               (throw (ex-info "Unknown CBOR tag" {:tag n})))))))
-                  7 (case n 20 false 21 true 22 nil (throw (ex-info "Unsupported simple value" {:head h})))
+                  7 (case n
+                      20 false 21 true 22 nil
+                      25 (half->float (raw 2))
+                      26 (Float/intBitsToFloat (unchecked-int (raw 4)))
+                      27 (Double/longBitsToDouble (raw 8))
+                      (throw (ex-info "Unsupported simple value" {:head h})))
                   (throw (ex-info "Unsupported CBOR type" {:head h})))))]
       (let [v (item 0)]
         [v @pos]))))
@@ -455,10 +651,7 @@
                                     (throw (ex-info "Unsupported CBOR head" {:n ai})))]
                     (loop [left width, value 0]
                       (if (zero? left) value
-                          (let [b (u8)]
-                            (when (> value (quot (- Long/MAX_VALUE b) 256))
-                              (throw (ex-info "Unsigned argument exceeds signed long" {})))
-                            (recur (dec left) (+ (* value 256) b))))))))
+                          (recur (dec left) (+' (*' value 256) (u8))))))))
             (copy! [n]
               (loop [left n]
                 (when (pos? left)
@@ -478,10 +671,7 @@
                   (0 1) (arg ai)
                   (2 3) (copy! (arg ai))
                   4 (children! (arg ai) (inc depth))
-                  5 (let [n (arg ai)]
-                      (when (> n (quot Long/MAX_VALUE 2))
-                        (throw (ex-info "Unsigned argument exceeds signed long" {})))
-                      (children! (* 2 n) (inc depth)))
+                  5 (children! (*' 2 (arg ai)) (inc depth))
                   6 (do (arg ai) (item (u8) (inc depth)))
                   ;; Float bits are a payload, not a length: copied, never read
                   ;; as a count, so a negative double is not an overflow.

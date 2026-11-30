@@ -5,9 +5,19 @@
 
 (defn tag-registry [] {:writers {} :readers {} :records {}})
 
+(def ^:private unregisterable
+  "Written before the registry is consulted, on the JVM and here, so a writer
+  for one could never run. The JVM refuses them; so does Jolt."
+  #{String Long Integer Short Byte Double Float Boolean (Class/forName "[B")
+    clojure.lang.Keyword clojure.lang.Symbol})
+
 (defn register-tag [reg tag cls write-fn read-fn]
   (when-not (and (integer? tag) (<= 0 tag Long/MAX_VALUE) (not (#{25 256} tag)))
     (throw (ex-info "Invalid or reserved CBOR tag" {:type :boring/bad-tag-number :tag tag})))
+  (when (and cls write-fn (contains? unregisterable cls))
+    (throw (ex-info (str "boring: " (.getName ^Class cls) " is written before the registry is consulted,"
+                         " so a handler for it could never run")
+                    {:type :boring/unregisterable-class :class cls})))
   (cond-> reg
     (and cls write-fn) (assoc-in [:writers cls] {:tag tag :writer write-fn})
     read-fn (assoc-in [:readers tag] read-fn)))
@@ -17,8 +27,40 @@
 (defn register-records [reg ctors]
   (reduce-kv (fn [r n ctor] (register-record r (str n) ctor)) reg ctors))
 
+(def ^:private archival-locked
+  "What `:archival` fixes, as on the JVM: a caller may restate these, not change them."
+  {:stringref false :seqs true :canonical true :canonical-order :rfc8949 :shapes false
+   :float-policy :preserve-width})
+
+(def ^:private decode-profiles #{:clojure :interop :archival :canonical :canonical-rfc7049})
+
+(defn- resolve-profile
+  "`[sorted? opts]`. `:clojure` is the default and leaves `opts` as they are;
+  `:archival` turns off text references, marks seqs and sorts map keys and set
+  elements by their encoded bytes. `:canonical` keeps its own writer."
+  [opts]
+  (when (and (contains? opts :profile) (nil? (:profile opts)))
+    (throw (ex-info "boring: :profile nil names no profile" {:type :boring/unknown-profile :profile nil})))
+  (case (:profile opts)
+    (nil :clojure) [false (dissoc opts :profile)]
+    :canonical [false opts]
+    :archival (do (doseq [[k v] archival-locked]
+                    (when (and (contains? opts k) (not= v (get opts k)))
+                      (throw (ex-info (str "boring: " [k] " cannot be overridden under the :archival profile"
+                                           " -- the profile defines " {k v})
+                                      {:type :boring/incompatible-options :profile :archival :option k}))))
+                  ;; Restated values are the profile's own; only the two the
+                  ;; writer reads go on.
+                  [true (-> (apply dissoc opts :profile (keys archival-locked))
+                            (assoc :stringref false :seqs true))])
+    (throw (ex-info "Unsupported profile on Jolt" {:type (if (decode-profiles (:profile opts))
+                                                           :boring/unsupported-profile
+                                                           :boring/unknown-profile)
+                                                   :profile (:profile opts)}))))
+
 (defn- write-value [writer v opts]
-  (let [seqs (get opts :seqs true)
+  (let [[sorted? opts] (resolve-profile opts)
+        seqs (get opts :seqs true)
         incl-meta (get opts :incl-metadata? true)]
     (when (and (= :canonical (:profile opts)) (true? (:seqs opts)))
       (throw (ex-info "Canonical encoding uses untagged sequences" {:seqs true})))
@@ -27,8 +69,16 @@
     (when-not (boolean? seqs)
       (throw (ex-info "Expected a boolean for :seqs" {:seqs seqs})))
     (binding [plain/*registry* (:registry opts) plain/*seqs* seqs
-              plain/*incl-metadata?* incl-meta]
+              plain/*incl-metadata?* incl-meta plain/*sorted?* sorted?]
       (writer v (dissoc opts :registry :seqs :incl-metadata?)))))
+
+(defn- decode-options
+  "Decoding takes the profile a value was written under, as on the JVM, and
+  reads every profile's output the same way."
+  [opts]
+  (when (and (contains? opts :profile) (not (decode-profiles (:profile opts))))
+    (throw (ex-info "Unknown profile" {:type :boring/unknown-profile :profile (:profile opts)})))
+  (dissoc opts :profile))
 
 (defn encode
   ([v] (encode v nil))
@@ -36,12 +86,17 @@
 
 (defn encode-indexed
   ([v] (encode-indexed v nil))
-  ([v opts] (write-value plain/encode-indexed v opts)))
+  ([v opts]
+   (when-not (contains? #{nil :clojure} (:profile opts))
+     (throw (ex-info "Indexed encoding on Jolt supports only the :clojure profile"
+                     {:type :boring/unsupported-profile :profile (:profile opts)})))
+   (write-value plain/encode-indexed v opts)))
 
 (defn decode
   ([bs] (plain/decode bs))
   ([bs opts]
-   (binding [plain/*registry* (:registry opts)] (plain/decode-with-options bs (dissoc opts :registry)))))
+   (let [opts (decode-options opts)]
+     (binding [plain/*registry* (:registry opts)] (plain/decode-with-options bs (dissoc opts :registry))))))
 
 ;; ## Streams and sequences
 ;;
@@ -82,8 +137,9 @@
    (write-bytes! out (encode v opts))))
 
 (defn- decode-at [bs start size opts]
-  (binding [plain/*registry* (:registry opts)]
-    (plain/decode-item bs start size (dissoc opts :registry))))
+  (let [opts (decode-options opts)]
+    (binding [plain/*registry* (:registry opts)]
+      (plain/decode-item bs start size (dissoc opts :registry)))))
 
 (defn- seq-options
   "Sequence readers take `:chunk-size` as the JVM's do. `decode-seq` has no
