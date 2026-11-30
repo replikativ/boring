@@ -1,6 +1,7 @@
 (ns boring.core
   "Jolt byte-array codec for definite CBOR values and Boring's container index."
-  (:require [boring.plain :as plain]))
+  (:require [boring.frame :as frame]
+            [boring.plain :as plain]))
 
 (defn tag-registry [] {:writers {} :readers {} :records {}})
 
@@ -41,3 +42,102 @@
   ([bs] (plain/decode bs))
   ([bs opts]
    (binding [plain/*registry* (:registry opts)] (plain/decode-with-options bs (dissoc opts :registry)))))
+
+;; ## Streams and sequences
+;;
+;; The JVM names, for callers that share code with it. Encoding stages the whole
+;; value before writing, so on Jolt `write-to!` is all-or-nothing and its memory
+;; is the size of the encoding, not the writer's buffer.
+
+(deftype Writer [opts])
+
+(defn writer
+  "A writer carrying `opts` for `write-to!`. `initial-size` is accepted for the
+  JVM signature and must be a non-negative integer; Jolt does not buffer in
+  chunks, so it sizes nothing. The options are checked here, as the JVM checks
+  them when it resolves them."
+  ([] (writer 256))
+  ([initial-size] (writer initial-size nil))
+  ([initial-size opts]
+   (when-not (and (integer? initial-size) (not (neg? initial-size)))
+     (throw (ex-info "Expected a non-negative integer initial size; options go in the second argument"
+                     {:initial-size initial-size})))
+   (encode nil opts)
+   (Writer. opts)))
+
+(defn- write-bytes! [^java.io.OutputStream out ^bytes bs]
+  (.write out bs 0 (alength bs))
+  (alength bs))
+
+(defn write-to!
+  "Encode `v` and write its bytes to `out`. Returns the byte count. The 3-arity
+  uses the writer's options; options passed to the 4-arity replace them."
+  ([w v out]
+   (when-not (instance? Writer w)
+     (throw (ex-info "Expected a writer from boring.core/writer" {:writer (type w)})))
+   (write-bytes! out (encode v (.-opts ^Writer w))))
+  ([w v out opts]
+   (when-not (instance? Writer w)
+     (throw (ex-info "Expected a writer from boring.core/writer" {:writer (type w)})))
+   (write-bytes! out (encode v opts))))
+
+(defn- decode-at [bs start size opts]
+  (binding [plain/*registry* (:registry opts)]
+    (plain/decode-item bs start size (dissoc opts :registry))))
+
+(defn decode-seq
+  "Lazily decode consecutive top-level CBOR items from `bs`.
+
+  A sealed sequence's trailing index frame is not an item and is skipped, as on
+  the JVM: the file's own back-pointer locates it, and failing that, a final
+  item shaped as that frame is dropped. A frame anywhere else is data."
+  ([bs] (decode-seq bs nil))
+  ([bs opts]
+   (let [footer (frame/footer-start bs)
+         size (if (neg? footer) (alength bs) footer)]
+     ((fn step [start]
+        (lazy-seq
+         (when (< start size)
+           (let [[v end] (decode-at bs start size opts)]
+             (when-not (and (= end (alength bs)) (frame/index-frame? v start))
+               (cons v (step end)))))))
+      0))))
+
+(defn decode-seq-from
+  "Lazily decode a CBOR sequence from an `InputStream`, one item at a time, so
+  memory is bounded by the largest item rather than by the stream.
+
+  `:chunk-size` (default 64 KiB) is the read-ahead buffer. The stream is read
+  past the item being decoded, as on the JVM; the caller owns it and closes it.
+  A final item shaped as Boring's index frame is the sealed sequence's footer
+  and is skipped."
+  ([in] (decode-seq-from in nil))
+  ([in opts]
+   (let [chunk (get opts :chunk-size 65536)
+         _ (when-not (and (integer? chunk) (<= 1 chunk Integer/MAX_VALUE))
+             (throw (ex-info "Expected a positive :chunk-size" {:chunk-size chunk})))
+         opts (dissoc opts :chunk-size)
+         in (java.io.BufferedInputStream. ^java.io.InputStream in (int chunk))]
+     ((fn step [start head]
+        (lazy-seq
+         (when-not (neg? head)
+           (let [bs (plain/read-item-bytes in head opts)
+                 n (alength bs)
+                 next-start (+ start n)
+                 decoded (try
+                           [(first (decode-at bs 0 n opts))]
+                           (catch clojure.lang.ExceptionInfo e
+                             ;; A frame that is the last item and exceeds the
+                             ;; caller's depth or item budget is still the footer.
+                             (if (and (#{"CBOR nesting limit" "CBOR item limit"} (ex-message e))
+                                      (frame/prefix-at? bs 0)
+                                      (neg? (.read in)))
+                               nil
+                               (throw e))))]
+             (when decoded
+               (let [v (first decoded)]
+                 (if (frame/index-frame? v start)
+                   (let [after (.read in)]
+                     (when-not (neg? after) (cons v (step next-start after))))
+                   (cons v (step next-start (.read in))))))))))
+      0 (.read in)))))

@@ -348,8 +348,9 @@
   [name payload]
   (if (map? payload)
     (unknown-record name payload)
-    #?(:clj (clojure.lang.TaggedLiteral/create (symbol name) payload)
-       :cljs (tagged-literal (symbol name) payload))))
+    ;; `tagged-literal` rather than `TaggedLiteral/create`: the same call on the
+    ;; JVM, and the one spelling Jolt and ClojureScript also provide.
+    (tagged-literal (symbol name) payload)))
 
 (defn frame-payload
   "The payload of an unregistered tag-27 frame: a field map for an
