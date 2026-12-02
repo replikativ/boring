@@ -25,6 +25,14 @@ here.
 
 ### Added
 
+- **Jolt covers what the JVM does.**
+  - **Coverage.** All CBOR input, every type and profile the JVM writes, and the JVM's options, registries, writer and reader API, including `write-seq!` with its sealed index and `build-index`. Errors carry the JVM's `:type` keywords, and the bytes match the JVM's.
+  - **Testing.** `test-jolt/check.sh` compares Jolt with the JVM on a corpus of every value type under each profile, and runs the shared cljc suites on Jolt.
+  - **Changed from the earlier Jolt codec.**
+    - The earlier codec refused indefinite lengths and capped `:max-depth` at 128; the new one reads indefinite lengths and accepts any `:max-depth`.
+    - `decode` returns the first item and ignores what follows it, as on the JVM.
+    - A count the input cannot back is `:boring/bad-count`; it was `:boring/truncated-input`.
+    - See [test-jolt/README.md](test-jolt/README.md) for where the Jolt runtime differs.
 - **Random access into encoded CBOR**, and the sealed offset index that makes it
   fast. `boring.nav` walks the wire format and materialises only what you ask
   for; `write-seq!` seals an index by default and `boring.nav/items` uses it to

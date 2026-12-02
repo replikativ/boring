@@ -36,10 +36,17 @@
       (is (= (Float/floatToRawIntBits (boring/decode bs)) (Float/floatToRawIntBits (plain/decode bs)))
           (pr-str half)))))
 
-(deftest malformed-and-unsupported
-  (doseq [octets [[97] [97 255] [1 2] [159 1 255] [216 25 1]
-                  [162 1 2 1 3]]]
-    (is (thrown? Exception (plain/decode (byte-array (map unchecked-byte octets)))))))
+(defn- verdict [f]
+  (try [:ok (f)]
+       (catch clojure.lang.ExceptionInfo e [:error (:type (ex-data e))])))
+
+(deftest malformed-input-gets-the-jvm-verdict
+  ;; The first item, with what follows it ignored, or the same typed error.
+  (doseq [octets [[97] [97 255] [1 2] [159 1 255] [159 1] [216 25 1] [162 1 2 1 3]
+                  [130 1] [255] [131 255 1 255 2 3] [95 32 255] [28] [248 10]
+                  [154 255 255 255 255] [216 39 99 1 2 3] [216 37 65 1]]]
+    (let [bs (byte-array (map unchecked-byte octets))]
+      (is (= (verdict #(boring/decode bs)) (verdict #(plain/decode bs))) (pr-str octets)))))
 
 (deftest indexed-unreferenced-value-is-written-once
   (let [v (Object.)

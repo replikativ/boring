@@ -15,7 +15,8 @@
             [boring.core :as boring]
             [boring.conformance :as c]
             [boring.data :as data]
-            #?(:clj [boring.nav])))
+            ;; Navigation is JVM-only: Jolt has the codec, not boring.nav.
+            #?@(:jolt [[boring.plain :as plain]] :clj [[boring.nav]])))
 
 ;; ---------------------------------------------------------------- generators
 
@@ -61,8 +62,10 @@
                      (java.math.BigInteger. (str %)))
                    (gen/large-integer* {:min -1e18 :max 1e18}))
           ;; BigDecimal with a VARYING SCALE — 1.50M and 1.5M must stay distinct
-         (gen/fmap (fn [[u sc]] (java.math.BigDecimal. (java.math.BigInteger/valueOf u)
-                                                       (int sc)))
+         ;; Built from its string form: the same unscaled value and scale on
+         ;; the JVM, and Jolt has neither BigInteger/valueOf nor a
+         ;; BigDecimal constructor that keeps a scale argument.
+         (gen/fmap (fn [[u sc]] (java.math.BigDecimal. (str u "E" (- sc))))
                    (gen/tuple gen/large-integer (gen/choose -20 20)))
          (gen/fmap (fn [[n d]] (/ (bigint n) (bigint (if (zero? d) 1 d))))
                    (gen/tuple gen/large-integer (gen/choose 1 1000)))
@@ -319,7 +322,12 @@
 ;; string contents, because a later reference is an index into a table that
 ;; skipped strings still have to populate.
 
-#?(:clj
+#?(:jolt
+   (defn- skip-end
+     "Byte offset the index walk's skipper ends at."
+     [^bytes bs]
+     (plain/skip-end bs))
+   :clj
    (defn- skip-end
      "Byte offset `skipValue` leaves the cursor at, from a fresh reader."
      [^bytes bs]
@@ -327,7 +335,12 @@
        (.skipValue r)
        (.position r))))
 
-#?(:clj
+#?(:jolt
+   (defn- read-end
+     "Byte offset decoding ends at -- the oracle."
+     [^bytes bs]
+     (second (plain/decode-item bs 0 (alength bs) {})))
+   :clj
    (defn- read-end
      "Byte offset `read` leaves the cursor at -- the oracle."
      [^bytes bs]
@@ -362,7 +375,17 @@
 ;; Skipping the FIRST of two concatenated items must land exactly on the
 ;; second, which is the property navigation actually depends on -- landing on
 ;; the wrong offset is how a wrong-but-plausible value gets returned.
-#?(:clj
+#?(:jolt
+   (defspec skip-lands-on-the-next-item 300
+     (prop/for-all [a gen-value b gen-value]
+                   (let [^bytes ba (boring/encode a)
+                         ^bytes bb (boring/encode b)
+                         both (byte-array (+ (alength ba) (alength bb)))]
+                     (System/arraycopy ba 0 both 0 (alength ba))
+                     (System/arraycopy bb 0 both (alength ba) (alength bb))
+                     (and (= (plain/skip-at both 0) (alength ba))
+                          (c/equiv? b (boring/decode-at both (alength ba)))))))
+   :clj
    (defspec skip-lands-on-the-next-item 300
      (prop/for-all [a gen-value b gen-value]
                    (let [^bytes ba (boring/encode a)
@@ -391,7 +414,8 @@
 ;; so walking the decoded structure would ask the navigator to descend into
 ;; things that are not containers. Asking the wire what it holds is both the
 ;; correct test and the one that documents the distinction.
-#?(:clj
+#?(:jolt nil
+   :clj
    (defn- nav-paths
      "Paths into `v` that are genuinely containers on the wire, one and two deep."
      [c v]
@@ -403,7 +427,8 @@
                      ik (keys (get v k))]
                  [k ik])))))
 
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec navigation-agrees-with-decode-then-get-in 300
      (prop/for-all [v (gen/map (gen/one-of [gen/string-ascii gen/large-integer])
                                gen-value {:max-elements 6})]
@@ -419,7 +444,8 @@
 
 ;; `raw-bytes` must be an independently decodable slice -- that is what makes it
 ;; safe to hand a subtree somewhere else without materialising it.
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec raw-bytes-of-a-subtree-decodes-alone 300
      (prop/for-all [v (gen/map gen/string-ascii gen-value {:max-elements 5})]
                    (let [opts {:stringref false}
@@ -433,7 +459,8 @@
 
 ;; count must agree with the decoded container, since it is read from the head
 ;; rather than counted.
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec cursor-count-agrees 300
      (prop/for-all [v (gen/map gen/string-ascii gen-value {:max-elements 6})]
                    (let [opts {:stringref false}
@@ -450,7 +477,8 @@
 ;; reduce over a cursor must see the same entries as the decoded map, and must
 ;; honour `reduced` -- the early-exit is what makes it usable as a source for
 ;; transducers over a file you do not want to read all of.
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec cursor-reduce-agrees-and-short-circuits 200
      (prop/for-all [v (gen/map gen/string-ascii gen/large-integer {:max-elements 6})]
                    (let [opts {:stringref false}
@@ -469,7 +497,8 @@
 ;; oversized scratch buffer -- so `nav/items` is what a log needs, and it must
 ;; agree item-for-item with `decode-seq`.
 
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec nav-items-agrees-with-decode-seq 200
      (prop/for-all [vs (gen/vector gen-value 0 8)]
                    (let [opts {:stringref false}
@@ -486,7 +515,8 @@
 
 ;; `reduced` must stop the walk, which is what makes a transducer over a large
 ;; log affordable -- otherwise every early-exit query still pays for the tail.
-#?(:clj
+#?(:jolt nil
+   :clj
    (defspec nav-items-short-circuits 200
      (prop/for-all [vs (gen/vector gen/large-integer 1 10)]
                    (let [opts {:stringref false}

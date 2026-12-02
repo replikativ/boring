@@ -1,11 +1,52 @@
-# Jolt byte-array codec
+# Jolt
 
-Require `[boring.core :as b]` from the ordinary `org.replikativ/boring` Maven dependency. On Jolt, `encode`, `encode-indexed` and `decode` support nil, booleans, signed 64-bit integers, text, byte strings, keywords, symbols, UUIDs, hash sets, millisecond dates, vectors, finite seqs, ordinary maps, records and registered application types. They also support doubles and floats at their own width, integers beyond the long range (tags 2 and 3), `BigDecimal` (tag 4), ratios (tag 30), and `int`, `long`, `float` and `double` arrays (RFC 8746 tags 78, 79, 85 and 86), all in the JVM's wire forms. Jolt keeps a bigint in the long range as a Long, so it writes `5N` as the integer 5; it reads the JVM's tag-2 form of such a value back as a Long. Half-precision floats decode to `Float`, as on the JVM.
+On [Jolt](https://github.com/jolt-lang/jolt), require `[boring.core :as b]` from the ordinary `org.replikativ/boring` Maven dependency. Jolt loads `boring/core.jolt` in place of the JVM namespace. It is a portable codec, `boring.plain`, under the JVM's API. It writes the JVM's bytes and reads them back to the same values.
 
-`encode` accepts `:profile :clojure` (the default) and `:profile :archival`. `:archival` writes no text references, marks seqs, and orders map keys and set elements by their encoded bytes, matching the JVM byte for byte. As on the JVM, it refuses `:stringref true` and `:seqs false` with `:boring/incompatible-options`, and accepts `:incl-metadata?` and `:registry`. The decoders accept any of the JVM's profile names and read every profile's output the same way. `encode-indexed` supports only `:clojure`. Text references and sealed indexes use the JVM wire layout. Map and set iteration order affects the bytes.
+## What is covered
 
-Use `tag-registry`, `register-record`, `register-records` and `register-tag` to install constructors or value conversions with the `:registry` option. Unknown records and custom tags retain their wire identity for supported payloads. Both writers accept `:stringref` and `:seqs`. By default lists and lazy seqs round-trip as seqs, including the empty list. With `:seqs false` they decode as vectors. Indexed writes also accept `:index` and `:index-min`. The decoder reads indexed values sequentially. Both writers preserve metadata by default and accept `:incl-metadata? false`. For deterministic wire formats, `encode` supports `:profile :canonical` on untagged nil, booleans, signed 64-bit integers, text, bytes, arrays (vectors or finite seqs) and ordinary maps of these values. Map keys are ordered by their unsigned encoded bytes. Tagged values, floats and metadata-bearing values with metadata enabled are outside this canonical subset. Both canonical encoding and decoding accept `:max-depth` from 1 to 128. Decoding also accepts `:max-items` (zero means unlimited), `:tolerate-unknown-tags`, and `:on-unknown-record` (`:fallback` or `:error`). Random-access navigation and mmap are outside the Jolt API.
+All of CBOR and every Clojure and Java type the JVM writes, under the same rules:
 
-For code shared with the JVM, `writer` and `write-to!` write one value to an `OutputStream` and return the byte count. Jolt stages the whole encoding first, so a failed write leaves nothing on the stream and memory follows the value's size, not the writer's. `decode-seq` reads consecutive top-level items from a byte array and `decode-seq-from` from an `InputStream`, one item at a time, so memory is bounded by the largest item. Both accept the decoding options above, and `decode-seq-from` also accepts `:chunk-size`. As on the JVM, a sealed sequence's trailing index frame is skipped, and a frame anywhere else is an item.
+- **Profiles.** `:clojure`, `:interop`, `:archival`, `:canonical` and `:canonical-rfc7049`, validated by the `boring.options` namespace the JVM and ClojureScript share.
+- **Writer options.** Text references, seq markers, metadata, `:float-policy`, shapes, and `:encode-fallback`.
+- **Decoding.** The decoders take the JVM's budgets and policies: `:max-depth`, `:max-items`, `:tolerate-unknown-tags`, `:on-unknown-record`, `:instant-type`, `:date-type`, `:validate-utf8`, `:check-duplicate-keys` and `:auto-construct-records?`.
+- **CBOR input.** Indefinite-length items, half floats, simple values and unknown tags are read, and errors carry the JVM's `:type`.
+- **Types.**
+  - Numbers: big integers, decimals and ratios.
+  - Time and identifiers: dates, instants, durations, local dates, periods, UUIDs and URIs.
+  - Text-like values: regexes and characters.
+  - Throwables.
+  - Clojure collections: sorted maps and sets, queues, records and tagged literals.
+  - Arrays: primitive arrays and matrices (RFC 8746), and boolean, char, String and Object arrays.
+- **Registries.** `tag-registry`, `register-tag`, `register-record`, `register-records` and `register-record-class`.
+- **API.**
+  - Encoding: `encode`, `encode-indexed` and `build-index`.
+  - Writers: `writer`, `encode-into!`, `encode-buffered!`, `buffer`, `write-to!`, `write-to-buffer!`, `write-indexed!`, `write-seq!` (which seals the JVM's offset index) and `seal-index!`.
+  - Decoding: `decode`, `decode-at`, `reader`, `decode-with`, `decode-seq` and `decode-seq-from`.
 
-Run `test-jolt/check.sh` with a JDK, Clojure CLI and unzip. On x86-64 Linux it downloads the pinned stock Jolt release and checks its digest. Set `JOLT` to an absolute executable path to use an installed runtime. The script stages the built jar and its embedded POM in a temporary Maven repository, then compares Jolt output against JVM fixtures from a consumer with only test code on its source path. The sequence cases also have the JVM read back what Jolt wrote.
+Navigation (`boring.nav`), mmap and in-place editing are JVM-only.
+
+## Where Jolt differs
+
+Each difference comes from the Jolt runtime, not from the codec:
+
+- **One integer type.** A big integer that fits a long is a Long on Jolt, so it is written as an integer. The JVM's tag-2 form of such a value is read back as a Long. A tag-30 ratio that reduces to an integer is written as an integer, where the JVM writes a `BigInt`.
+- **No lone surrogates.** Jolt strings hold Unicode scalar values. A string built from a lone surrogate already holds U+FFFD, so there is nothing to refuse.
+- **Map and set order.** Unsorted maps and sets keep their iteration order, which matches the JVM's for the same keys.
+
+## Tests
+
+Run `test-jolt/check.sh` with a JDK, the Clojure CLI and unzip. On x86-64 Linux it downloads the pinned stock Jolt release and checks its digest. To use an installed runtime, set `JOLT` to an absolute executable path.
+
+The script stages the built jar and its embedded POM in a temporary Maven repository. Consumers with only test code on their source path then check Jolt against the jar:
+
+- **JVM oracles.** The JVM writes fixtures, and Jolt must write the same bytes and read the JVM's bytes back:
+  - canonical order and limits;
+  - indexes;
+  - records;
+  - sequences and sealed `write-seq!` files;
+  - numbers;
+  - `profile_cases.clj`, about a hundred values under ten profile and option sets. Each goes through `encode` and `encode-indexed`, then the JVM's bytes are re-encoded under the same options and under the defaults, and indexed and sealed at a non-zero offset.
+  - `hostile_cases.clj`, about 6000 short and mostly malformed inputs. Each goes through `decode`, `decode-seq` and `decode-seq-from`, and Jolt must give the same values and error types as the JVM.
+  - `api_cases.clj`, argument handling: bad sources, offsets, borrowed buffers and option and registry validation. Where the JVM lets a raw host exception escape, Jolt must raise a typed error instead.
+- **Round trip.** The JVM reads back the sequences Jolt wrote.
+- **Shared suites.** The cljc suites the JVM and ClojureScript run (conformance, golden, generative and the rest, listed in `shared_suites.clj`) run on Jolt against the same jar. The suites mark the few places Jolt's runtime differs with a `:jolt` reader branch.

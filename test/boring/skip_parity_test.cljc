@@ -17,8 +17,8 @@
             [clojure.test :refer [deftest is testing]]
             [boring.conformance :refer [hex->bytes]]
             [boring.core :as b]
-            #?(:cljs [boring.reader :as rd]))
-  #?(:clj (:import [org.replikativ.boring Reader])))
+            #?@(:jolt [[boring.plain :as plain]] :cljs [[boring.reader :as rd]]))
+  #?@(:jolt [] :clj [(:import [org.replikativ.boring Reader])]))
 
 (defn- verdict
   "`:ok`, or the `:type` of the typed error, or `:untyped` for anything else.
@@ -34,7 +34,8 @@
 (defn- skip-at
   "The platform's structural skip over the item at offset `p`."
   [bs p]
-  #?(:clj (.skipFrom (Reader. ^bytes bs) (long p))
+  #?(:jolt (plain/skip-at bs p)
+     :clj (.skipFrom (Reader. ^bytes bs) (long p))
      :cljs (rd/skip-from (rd/reader bs) p)))
 
 (defn- skip-verdict [bs] (verdict #(skip-at bs 0)))
@@ -159,10 +160,10 @@
 
 (deftest positional-accessors-past-the-end-are-typed-truncation
   (let [bs (hex->bytes "8101")
-        mk (fn [] #?(:clj (Reader. ^bytes bs) :cljs (rd/reader bs)))]
-    (doseq [[nm f] [["major-at"    #(#?(:clj .majorAt :cljs rd/major-at) (mk) 99)]
-                    ["head-arg-at" #(#?(:clj .headArgAt :cljs rd/head-arg-at) (mk) 99)]
-                    ["head-end-at" #(#?(:clj .headEndAt :cljs rd/head-end-at) (mk) 99)]
+        mk (fn [] #?(:jolt bs :clj (Reader. ^bytes bs) :cljs (rd/reader bs)))]
+    (doseq [[nm f] [["major-at"    #(#?(:jolt plain/major-at :clj .majorAt :cljs rd/major-at) (mk) 99)]
+                    ["head-arg-at" #(#?(:jolt plain/head-arg-at :clj .headArgAt :cljs rd/head-arg-at) (mk) 99)]
+                    ["head-end-at" #(#?(:jolt plain/head-end-at :clj .headEndAt :cljs rd/head-end-at) (mk) 99)]
                     ["skip-from"   #(skip-at bs 99)]]]
       (is (= :boring/truncated-input (verdict f))
           (str nm " at offset 99 of a two-byte buffer")))))
@@ -324,8 +325,10 @@
             genuinely have different types here -- `clojure.lang.Ratio` against
             `boring.data/Rational` -- and the bytes are what crosses."
     (doseq [[hex expected what]
-            [["d81e820402" "c24102"     "30([4,2]) reduces to the integer 2"]
-             ["d81e820201" "c24102"     "30([2,1]) is already an integer"]
+            ;; Jolt has one integer type, so the BigInt the JVM's division
+            ;; yields is an ordinary integer there and is written as one.
+            [["d81e820402" #?(:jolt "02" :default "c24102") "30([4,2]) reduces to the integer 2"]
+             ["d81e820201" #?(:jolt "02" :default "c24102") "30([2,1]) is already an integer"]
              ["d81e820121" "d81e822002" "30([1,-2]) puts the sign on top"]
              ["d81e822002" "d81e822002" "30([-1,2]) is already normal"]
              ["d81e82021864" "d81e82011832" "30([2,100]) reduces to 1/50"]

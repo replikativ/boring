@@ -1003,7 +1003,10 @@
                        ["reversed pair"           (str (char 0xDC00) (char 0xD800))]
                        ["unpaired inside a longer string"
                         (str "a-reasonably-long-prefix-here" (char 0xD800) "tail")]]]
-      (is (contains? (try-encode s {}) :err) (str label " must be refused"))))
+      ;; Jolt cannot hold one: its strings are Unicode scalar values, and
+      ;; building one from a lone surrogate already gives U+FFFD.
+      #?(:jolt (is (.contains ^String s "\uFFFD") (str label " is already a replacement character"))
+         :default (is (contains? (try-encode s {}) :err) (str label " must be refused")))))
 
   (testing "a WELL-FORMED pair is untouched, including as a map key and inside
             an identifier -- the check must not reject legal astral text"
@@ -1431,7 +1434,9 @@
             interesting numbers passes and 1.50 fails in production."
     (doseq [hex ["c482211896" "c48221c248ab54a98ceb1f0adb"]]
       (let [u (data/decimal-unscaled (boring/decode (c/hex->bytes hex)))]
-        #?(:clj  (is (instance? java.math.BigInteger u) hex)
+        ;; Jolt has one integer type, of any magnitude.
+        #?(:jolt (is (integer? u) hex)
+           :clj  (is (instance? java.math.BigInteger u) hex)
            :cljs (is (= "bigint" (goog/typeOf u)) hex))))
 
     ;; The arithmetic kontor actually performs, on both magnitudes.
@@ -2614,13 +2619,18 @@
        (let [bos (java.io.ByteArrayOutputStream.)]
          (.write bos ^bytes (c/hex->bytes "d82882831a0007a1200101d84e5a0007a120"))
          (dotimes [_ 500000] (.write bos 1))
-         (let [doc (.toByteArray bos)
-               tmx (java.lang.management.ManagementFactory/getThreadMXBean)
-               tid (.getId (Thread/currentThread))
-               before (.getThreadAllocatedBytes tmx tid)]
-           (err-type #(doall (boring/decode-seq doc {:max-items 100})))
-           (is (< (- (.getThreadAllocatedBytes tmx tid) before) 50000000)
-               "the budgeted decode must not allocate the whole reconstruction"))))))
+         (let [doc (.toByteArray bos)]
+           ;; Jolt has no per-thread allocation counter; that the budgeted
+           ;; decode fails typed is still checked there.
+           #?(:jolt
+              (is (keyword? (err-type #(doall (boring/decode-seq doc {:max-items 100})))))
+              :default
+              (let [tmx (java.lang.management.ManagementFactory/getThreadMXBean)
+                    tid (.getId (Thread/currentThread))
+                    before (.getThreadAllocatedBytes tmx tid)]
+                (err-type #(doall (boring/decode-seq doc {:max-items 100})))
+                (is (< (- (.getThreadAllocatedBytes tmx tid) before) 50000000)
+                    "the budgeted decode must not allocate the whole reconstruction"))))))))
 
 (deftest rfc-3339-offsets-stop-at-eighteen-hours-exactly
   (testing "the narrowing landed on `1[0-8]:[0-5]\\d`, which admits +18:01 to

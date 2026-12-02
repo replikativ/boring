@@ -30,7 +30,8 @@
   documented reusable-writer idiom, and not at all on the nil-options fast
   path, where the defaults are legal by construction."
   (:require [boring.data :as data])
-  #?(:clj (:import (org.replikativ.boring TagRegistry))))
+  ;; Jolt has no Java classes of boring's own; its registry is a map.
+  #?@(:jolt [] :clj [(:import (org.replikativ.boring TagRegistry))]))
 
 ;; ---------------------------------------------------------------- profiles
 
@@ -194,7 +195,8 @@
   (and (whole? v) (>= v lo) (<= v hi)))
 
 (defn- registry? [v]
-  #?(:clj (instance? TagRegistry v)
+  #?(:jolt (map? v)
+     :clj (instance? TagRegistry v)
      :cljs (map? v)))
 
 (defn- callable?

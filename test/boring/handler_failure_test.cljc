@@ -69,7 +69,10 @@
   (let [reg (boring/register-tag (boring/tag-registry) 4242
                                  #?(:clj java.net.URI :cljs js/String)
                                  str
-                                 (fn [s] #?(:clj (java.net.URI. s)
+                                 ;; Jolt's URI constructor takes any value, so
+                                 ;; the type check the JVM's does is spelled out.
+                                 (fn [s] #?(:jolt (java.net.URI. ^String (cast String s))
+                                            :clj (java.net.URI. s)
                                             :cljs (if (re-find #"^\w+:" s)
                                                     s
                                                     (throw (js/Error. "bad uri"))))))]
