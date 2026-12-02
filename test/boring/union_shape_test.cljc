@@ -25,7 +25,7 @@
   about. The byte-level assertions below are the part that would catch it."
   (:require [clojure.test :refer [deftest is testing]]
             [boring.core :as boring]
-            #?(:clj [boring.nav])
+            #?@(:jolt [] :clj [[boring.nav]])
             [boring.data :as data]))
 
 (def ^:private O {:shapes true :stringref false})
@@ -151,7 +151,8 @@
 ;;
 ;; JVM only -- `boring.nav` has no ClojureScript port yet.
 
-#?(:clj
+#?(:jolt nil
+   :clj
    (deftest nav-agrees-with-decode-on-ragged-rows
      (testing "TWO READERS, ONE ANSWER. `boring.nav` presents a shaped row as a
                map without building one, so it re-derives what the decoder

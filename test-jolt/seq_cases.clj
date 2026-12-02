@@ -111,15 +111,19 @@
 
 (defn- jolt-only-checks []
   (let [from-stream #(vec (b/decode-seq-from (stream %)))]
-    (assert (= :boring/truncated-input
+    ;; The JVM's verdicts: a count the remaining bytes cannot back is a bad
+    ;; count, and only an item cut short with no count to check is truncated.
+    (assert (= :boring/bad-count
                (error-type #(from-stream [0x5b 0x00 0x00 0x00 0x10 0x00 0x00 0x00 0x00 0x01])))
-            "a forged string length fails as truncation")
-    (assert (= :boring/truncated-input (error-type #(from-stream [0x82 0x01])))
-            "a truncated stream")
-    (assert (= :boring/truncated-input
+            "a forged string length is a bad count")
+    (assert (= :boring/bad-count (error-type #(from-stream [0x82 0x01])))
+            "an array short of its count")
+    (assert (= :boring/bad-count
                (error-type #(vec (b/decode-seq (byte-array [0x01 0x82 0x01])))))
-            "a truncated array")
-    (assert (throws? #(from-stream [0x9f 0x01 0xff])) "indefinite lengths are refused"))
+            "an array short of its count, from bytes")
+    (assert (= :boring/truncated-input (error-type #(from-stream [0x9f 0x01])))
+            "an indefinite array with no break")
+    (assert (= [[1]] (from-stream [0x9f 0x01 0xff])) "indefinite lengths are read"))
   (assert (= 1 (first (b/decode-seq-from (one-item-then-fails (byte-array [0x01])) {:chunk-size 1})))
           "the first item is returned without reading ahead")
   (let [out (ByteArrayOutputStream.)
@@ -130,18 +134,22 @@
                (vec (.toByteArray out)))
             "the 4-arity's options replace the writer's"))
   (assert (throws? #(b/writer {:stringref false})) "options passed as the size")
-  (assert (throws? #(b/writer 16 {:no-such-option true})) "unknown options at writer creation"))
+  ;; As on the JVM: an unknown key passes, a near miss of a real one does not.
+  (assert (some? (b/writer 16 {:no-such-option true})) "unknown options pass")
+  (assert (throws? #(b/writer 16 {:stringrefs false})) "a misspelt option at writer creation"))
+
+(defn- sealed-of
+  "`values` through `write-seq!`, sealed with its offset index."
+  ^bytes [vs]
+  (let [out (ByteArrayOutputStream.)]
+    (b/write-seq! (b/writer 4096 {:stringref false}) vs out)
+    (.toByteArray out)))
 
 (defn -main [mode dir]
   (case mode
     ;; JVM: write the fixtures and record what the JVM's readers see.
     "write"
-    (let [;; JVM-only, and Jolt analyses the whole file: resolved, not named.
-          write-seq! (resolve 'boring.core/write-seq!)
-          sealed-of (fn [vs] (let [out (ByteArrayOutputStream.)]
-                               (write-seq! (b/writer 4096 {:stringref false}) vs out)
-                               (.toByteArray out)))
-          plain (plain-bytes)
+    (let [plain (plain-bytes)
           sealed (sealed-of values)
           small-sealed (sealed-of (range 5))
           ;; A sealed batch followed by more data: its frame is no longer last,
@@ -169,6 +177,10 @@
       (assert (= 1 (count (filter index-frame? both))) "a frame that is not last stays an item")
       (assert (same-items? (concat values values) (remove index-frame? both)) "concatenated items")
       (jolt-only-checks)
+      (assert (= (vec (read-file dir "sealed.cbor")) (vec (sealed-of values)))
+              "write-seq! seals the JVM's bytes")
+      (assert (= (vec (read-file dir "small-sealed.cbor")) (vec (sealed-of (range 5))))
+              "write-seq! seals the JVM's bytes for a short sequence")
       (let [ours (plain-bytes)]
         (assert (= (vec (read-file dir "plain.cbor")) (vec ours)) "write-to! bytes match the JVM")
         ;; Written through a file stream, not a ByteArrayOutputStream.

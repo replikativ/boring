@@ -28,7 +28,10 @@
 
             Canonical SETS have always checked this. Maps did not, on either
             platform; the JVM was fixed first and ClojureScript kept the gap."
-    (let [m #?(:clj (doto (java.util.IdentityHashMap.)
+    ;; Jolt has one integer type, so its fixture is a Date and an Instant at
+    ;; the same millisecond: distinct keys that encode to the same tag 0.
+    (let [m #?(:jolt {(java.util.Date. 0) "a" (java.time.Instant/ofEpochMilli 0) "b"}
+               :clj (doto (java.util.IdentityHashMap.)
                       (.put (Long/valueOf 1) "a")
                       (.put java.math.BigInteger/ONE "b"))
                ;; `1` and `(js/BigInt 1)` are distinct keys that both encode to
@@ -45,7 +48,8 @@
     ;; BigInteger 1 are the same element. A java.util.LinkedHashSet uses
     ;; `.equals`, which says they are not -- so it can, and boring encodes any
     ;; java.util.Set.
-    (let [s #?(:clj (doto (java.util.LinkedHashSet.)
+    (let [s #?(:jolt #{(java.util.Date. 0) (java.time.Instant/ofEpochMilli 0)}
+               :clj (doto (java.util.LinkedHashSet.)
                       (.add (Long/valueOf 1))
                       (.add java.math.BigInteger/ONE))
                :cljs #{1 (js/BigInt 1)})]

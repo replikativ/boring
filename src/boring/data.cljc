@@ -396,7 +396,10 @@
   cross-platform byte divergence introduced by the round trip through this
   function, not present in the data."
   [unscaled scale]
-  #?(:clj  (java.math.BigDecimal. (biginteger unscaled) (int scale))
+  ;; Through the string form on Jolt, whose BigDecimal constructor drops the
+  ;; scale argument.
+  #?(:jolt (java.math.BigDecimal. (str unscaled "E" (- scale)))
+     :clj  (java.math.BigDecimal. (biginteger unscaled) (int scale))
      :cljs (decimal (- scale)
                     (if (and (= "bigint" (goog/typeOf unscaled))
                              (<= (js/BigInt (- js/Number.MAX_SAFE_INTEGER)) unscaled)

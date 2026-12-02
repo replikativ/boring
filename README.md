@@ -82,7 +82,7 @@ Source dependencies also need the Java classes compiled. After adding a
 `:git/url` or `:local/root` dependency, run `clj -X:deps prep`;
 use `-Sforce` when recompiling changed Java sources.
 
-Stock Jolt uses the same Maven dependency. Its byte-array codec supports ordinary and indexed writes. See the [Jolt API and compatibility tests](test-jolt/README.md) for supported values and options.
+Stock Jolt uses the same Maven dependency and the same API, profiles and options, writing the JVM's bytes; navigation and mmap are JVM-only. See [Jolt](test-jolt/README.md) for what differs and how it is tested.
 
 ## Encode and decode
 
