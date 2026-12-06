@@ -62,6 +62,35 @@
       (is (re-find #"keyword" (str msg)) msg)
       (is (re-find #":score" (str msg)) msg))))
 
+(defrecord Probe [v])
+
+(deftest no-fallback-is-consulted
+  ;; The refusal is DIRECT, like a sorted map with a custom comparator, not the
+  ;; unknown-type path: a fallback that would rescue the value must never see
+  ;; it. A regression routing the symbol through that path would otherwise
+  ;; still raise :boring/unsupported-type whenever no fallback is installed.
+  (let [s (symbol ":score")]
+    (doseq [[where v] (assoc (placements s) :metadata (with-meta [1] {:m s}))]
+      (let [calls (atom [])
+            d (refusal #(boring/encode v {:encode-fallback (fn [x] (swap! calls conj x) "rescued")}))]
+        (is (= :boring/unsupported-type (:type d)) (str where))
+        (is (= [] @calls) (str where))))
+    (testing "a fallback whose RESULT is the symbol: called once, for the
+              unknown value, and its result refused rather than rescued"
+      (let [calls (atom [])
+            d (refusal #(boring/encode [(fn [] 1)]
+                                       {:encode-fallback (fn [x] (swap! calls conj x) s)}))]
+        (is (= :boring/unsupported-type (:type d)))
+        (is (= 1 (count @calls)))))
+    (testing "a registered tag writer whose result is the symbol"
+      (let [calls (atom [])
+            reg (boring/register-tag (boring/tag-registry) 40000 Probe (fn [_] s) nil)
+            d (refusal #(boring/encode (->Probe 1)
+                                       {:registry reg
+                                        :encode-fallback (fn [x] (swap! calls conj x) "rescued")}))]
+        (is (= :boring/unsupported-type (:type d)))
+        (is (= [] @calls))))))
+
 #?(:clj
    (deftest the-sequence-writers-refuse-it-too
      (doseq [s colon-symbols]
@@ -79,6 +108,14 @@
     (doseq [s [(symbol "a:b") (symbol "a" ":b") (symbol "x/y:")]]
       (is (= s (boring/decode (boring/encode s))) (pr-str s))
       (is (symbol? (boring/decode (boring/encode s))) (pr-str s)))))
+
+(deftest a-tagged-literal-tag-is-not-a-tag-39-value
+  ;; Its tag is written as a tag-27 TYPE NAME, which is text: nothing reads it
+  ;; back as a keyword, so it is not refused.
+  (let [tl (tagged-literal (symbol ":x") 1)
+        back (boring/decode (boring/encode tl))]
+    (is (= (symbol ":x") (:tag back)))
+    (is (= 1 (:form back)))))
 
 (deftest keywords-with-colons-still-round-trip
   (doseq [k [(keyword ":x") (keyword "a 1 :b") (keyword ":a" "b") :score :user/name]

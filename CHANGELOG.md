@@ -28,8 +28,10 @@ here.
   `:score`, and read back as that keyword. A namespace starting with `:`, as in
   `(symbol ":a" "b")`, did the same. Neither is valid EDN or Clojure syntax.
   The JVM, ClojureScript and Jolt writers now raise `:boring/unsupported-type`
-  for such a symbol. No valid value changes bytes. Keywords, including
-  `(keyword ":x")`, and symbols with a `:` elsewhere are unaffected. Old data
+  for such a symbol as a value (tag 39). No valid value changes bytes.
+  Keywords, including `(keyword ":x")`, and symbols with a `:` elsewhere are
+  unaffected, and so is a `tagged-literal` whose tag is such a symbol: its tag
+  is written as a tag-27 type name, which is text, not tag 39. Old data
   holding such a symbol already decoded as the keyword and still does. See
   [doc/COMPATIBILITY.md](doc/COMPATIBILITY.md).
 - **Python reference reader: `Keyword` and `Symbol` no longer equal a plain

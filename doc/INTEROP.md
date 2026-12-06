@@ -230,9 +230,13 @@ def loads(data):
 ```
 
 `Keyword` and `Symbol` subclass `str`, so string methods work on them, but
-they never compare or hash equal to a plain `str`: `Keyword(":x") == ":x"` is
-`False`, and `{Keyword(":x"): 1, ":x": 2}` holds two entries, as the Clojure
-map it came from did. Look a keyword key up with `Keyword(":x")`, not `":x"`.
+they never compare equal to a plain `str`: `Keyword(":x") == ":x"` is `False`,
+and `{Keyword(":x"): 1, ":x": 2}` holds two entries, as the Clojure map it came
+from did. Equality is by exact type and text. The hash is the hash of the type
+name and the text, so it is consistent with that equality; it usually differs
+from the plain string's hash, but dict and set correctness rest on the
+equality, not on the hashes being different. Look a keyword key up with
+`Keyword(":x")`, not `":x"`.
 
 ### Sequences
 

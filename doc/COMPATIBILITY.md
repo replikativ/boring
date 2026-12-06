@@ -238,7 +238,9 @@ ClojureScript and Jolt, as they refuse other values they cannot represent.
 comparator: the type is supported, this value is not. A `:` elsewhere in a
 symbol, as in `a:b` or `(symbol "a" ":b")`, is unaffected. Keywords are
 unaffected, including `(keyword ":x")`, which is written as `::x` and reads
-back as itself.
+back as itself. The refusal is for a symbol written as a value, with tag 39. A
+`tagged-literal` whose tag is such a symbol is still written: its tag becomes a
+tag-27 type name, which is text, and reads back as the same symbol.
 
 No valid value changes bytes. Data written by earlier versions that holds
 such a symbol already decodes as the keyword, and still does: the reader is
