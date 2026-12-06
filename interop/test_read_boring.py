@@ -86,6 +86,25 @@ EXPECTED = {
 }
 
 
+def check_identifiers(failures):
+    """Keyword and Symbol never equal, or hash like, the plain string."""
+    kw, sym = Keyword(":x"), Symbol("x")
+    if kw == ":x" or ":x" == kw or not (kw != ":x"):
+        failures.append("Keyword(':x') compares equal to the string ':x'")
+    if sym == "x" or "x" == sym:
+        failures.append("Symbol('x') compares equal to the string 'x'")
+    if len({kw: 1, ":x": 2}) != 2:
+        failures.append("{Keyword(':x'): 1, ':x': 2} does not hold two entries")
+    if len({sym: 1, "x": 2}) != 2:
+        failures.append("{Symbol('x'): 1, 'x': 2} does not hold two entries")
+    if Keyword(":x") != Keyword(":x") or hash(Keyword(":x")) != hash(Keyword(":x")):
+        failures.append("equal Keywords do not compare or hash equal")
+    if Keyword(":x") == Symbol(":x"):
+        failures.append("a Keyword equals a Symbol with the same text")
+    if not kw.startswith(":") or str(kw) != ":x":
+        failures.append("Keyword lost its str behaviour")
+
+
 def main():
     with open(FIXTURE, "rb") as fp:
         actual = load(fp)
@@ -120,9 +139,12 @@ def main():
                 f"decimal lost its scale: {actual['decimal'].as_tuple()!r}")
 
     # A keyword must not compare equal to the bare string, or a consumer using
-    # them as dict keys silently conflates :a with "a".
-    if actual.get("keyword") == "user/name":
-        failures.append("Keyword compares equal to the un-prefixed string")
+    # them as dict keys silently conflates :a with "a" -- nor to the string
+    # with its own spelling, ":user/name".
+    if actual.get("keyword") in ("user/name", ":user/name"):
+        failures.append("Keyword compares equal to a plain string")
+
+    check_identifiers(failures)
 
     if failures:
         print(f"FAIL — {len(failures)} problem(s):")

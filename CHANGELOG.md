@@ -32,6 +32,10 @@ here.
   `(keyword ":x")`, and symbols with a `:` elsewhere are unaffected. Old data
   holding such a symbol already decoded as the keyword and still does. See
   [doc/COMPATIBILITY.md](doc/COMPATIBILITY.md).
+- **Python reference reader: `Keyword` and `Symbol` no longer equal a plain
+  `str`.** `Keyword(":x") == ":x"` was `True`, so `{Keyword(":x"): 1, ":x": 2}`
+  held one entry. They still subclass `str`, but compare and hash only as their
+  own type. Look keyword keys up with `Keyword(":x")`.
 
 ### Added
 

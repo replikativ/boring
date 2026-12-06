@@ -39,7 +39,14 @@ Three rows deserve attention.
 **Tag 39 is where Clojure shows through.** A keyword is a string with a leading
 `:`; a symbol is the same tag without one. Distinguishing them matters: if you
 flatten both to plain strings, `:a` and `"a"` become the same map key and you
-have silently merged two entries.
+have silently merged two entries. Keep the keyword distinct from the string
+with its OWN spelling too: the keyword `:x` travels as tag 39 over the text
+`":x"`, and a map may hold both it and the string `":x"` as keys.
+
+Because the leading `:` is the whole distinction, boring refuses to write a
+symbol whose text starts with one, such as `(symbol ":x")`; it would read back
+as the keyword. A tag-39 string from boring that starts with `:` is always a
+keyword.
 
 **Tags 77–86 are registered, standard, and frequently unimplemented.** Python's
 `cbor2` hands back a raw `CBORTag(79, b"…")` rather than a list. This is worth
@@ -218,6 +225,11 @@ def _tag_hook(decoder, tag):
 def loads(data):
     return cbor2.loads(data, tag_hook=_tag_hook)
 ```
+
+`Keyword` and `Symbol` subclass `str`, so string methods work on them, but
+they never compare or hash equal to a plain `str`: `Keyword(":x") == ":x"` is
+`False`, and `{Keyword(":x"): 1, ":x": 2}` holds two entries, as the Clojure
+map it came from did. Look a keyword key up with `Keyword(":x")`, not `":x"`.
 
 Run it yourself:
 

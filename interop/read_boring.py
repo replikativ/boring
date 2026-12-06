@@ -55,21 +55,43 @@ TYPED_ARRAYS = {
 }
 
 
-class Keyword(str):
-    """A Clojure keyword. Subclasses str so it works as a dict key and prints
-    readably; the leading ':' is kept so ':a' and 'a' stay distinguishable."""
+class _Ident(str):
+    """Tag 39's text, as a type of its own.
+
+    Subclasses str for the convenience -- `kw.startswith(":user/")`, slicing,
+    printing -- but NOT for equality. A plain `str` subclass compares and
+    hashes as its text, so `Keyword(":x") == ":x"` was True and
+    `{Keyword(":x"): 1, ":x": 2}` collapsed to ONE entry: a keyword key and a
+    string key with the same spelling merged silently, which is exactly the
+    conflation tag 39 exists to prevent. Equal only to the same type with the
+    same text, and hashed apart from the plain string.
+    """
     __slots__ = ()
 
+    def __eq__(self, other):
+        return type(other) is type(self) and str.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash((type(self).__name__, str.__str__(self)))
+
     def __repr__(self):
-        return f"Keyword({str.__repr__(self)})"
+        return f"{type(self).__name__}({str.__repr__(self)})"
 
 
-class Symbol(str):
-    """A Clojure symbol. Distinguished from Keyword by the absence of ':'."""
+class Keyword(_Ident):
+    """A Clojure keyword. The leading ':' is kept, so the text is what tag 39
+    carries; it never equals a plain str, so ':a' the keyword and ':a' the
+    string stay two dict keys."""
     __slots__ = ()
 
-    def __repr__(self):
-        return f"Symbol({str.__repr__(self)})"
+
+class Symbol(_Ident):
+    """A Clojure symbol. Distinguished from Keyword by the absence of ':', and
+    never equal to a plain str."""
+    __slots__ = ()
 
 
 class Record:
