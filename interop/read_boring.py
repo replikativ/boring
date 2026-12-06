@@ -201,9 +201,9 @@ def load(fp):
 # metadata, never data: a reader that returns it as an item reads a file of N
 # records as N+1.
 #
-# THE FOOTER THIS READER DROPS IS EXACTLY THE ONE BORING'S WRITER EMITS: the
-# frame `seal-index!` appends, recognised on bytes the way boring's
-# `decode-seq` recognises it first (`boring.frame/footer-start`):
+# THE FOOTER THIS READER DROPS is any final top-level item that passes the
+# byte check for the frame `seal-index!` appends -- the check boring's
+# `decode-seq` makes first (`boring.frame/footer-start`):
 #
 #   1. the final 9 bytes are 0x48 and an 8-byte big-endian pointer p;
 #   2. p lies inside the file, before those 9 bytes;
@@ -213,21 +213,24 @@ def load(fp):
 #      walking heads with boring's structural checks and bounds. A malformed
 #      or too deeply nested item there RAISES, as it does in boring.
 #
-# Nothing is decoded to decide this, so a forged frame cannot make this
-# allocate.
+# Nothing is decoded to decide this: the footer's payload is never
+# materialised, and the walk's own storage is bounded by the skip limit, so a
+# forged frame cannot make this allocate in proportion to what it claims.
 #
 # THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are read
 # from the start; when one would START at p, the rest of the file is the frame
 # and reading stops. An item that spans p is ordinary data and is read whole:
 # a 31-byte byte string can hold a perfect frame, pointer and all.
 #
-# A FRAME ENCODED ANY OTHER WAY IS RETURNED AS AN ITEM. boring's `decode-seq`
-# has a second, decoded test (`boring.frame/index-frame?`) that can also drop a
-# last item spelled differently -- a payload array of indefinite length, the
-# frame wrapped in tag 256 -- but matching it means reproducing boring's
-# semantic decode (which tags it keeps, which it unwraps, metadata, reference
-# errors). boring's writer never emits those spellings, so this reader does
-# not try: such an item comes back as a `Record("boring/index", ...)`.
+# EVERY OTHER ITEM IS DECODED AS USUAL, with cbor2's tag handling and errors
+# and the tag hook above -- including a frame spelled in a way the byte check
+# does not accept. boring's `decode-seq` has a second, decoded test
+# (`boring.frame/index-frame?`) that can also drop a last item spelled
+# differently -- a payload array of indefinite length, the frame wrapped in
+# tag 256 -- but matching it means reproducing boring's semantic decode (which
+# tags it keeps, which it unwraps, metadata, reference errors). boring's
+# writer never emits those spellings, so this reader does not try: such an
+# item is decoded like any other, typically to a `Record("boring/index", ...)`.
 #
 # Concatenated sealed files: the final pointer is relative to the start of the
 # LAST file, so in the joined file it does not name the final frame's offset.
@@ -248,6 +251,22 @@ _FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
 _SKIP_LIMIT = 1024
 
 
+def _head(buf, pos, ib):
+    """The argument of the head byte `ib`, whose extra bytes start at `pos`:
+    (arg, new pos), arg None for an indefinite length. Reserved heads raise."""
+    ai = ib & 0x1f
+    if ai < 24:
+        return ai, pos
+    if ai <= 27:
+        width = 1 << (ai - 24)
+        if pos + width > len(buf):
+            raise ValueError("truncated CBOR head")
+        return int.from_bytes(buf[pos:pos + width], "big"), pos + width
+    if ai == 31 and (ib >> 5) in (2, 3, 4, 5):
+        return None, pos
+    raise ValueError(f"malformed CBOR head 0x{ib:02x}")
+
+
 def _item_end(buf, pos):
     """Where the CBOR item starting at `pos` ends, walking heads only.
 
@@ -256,12 +275,14 @@ def _item_end(buf, pos):
     outside an indefinite-length item, a chunk of an indefinite-length string
     that is not a definite string of the same major type, an indefinite-length
     map that ends after a key, more than `_SKIP_LIMIT` nested containers, and a
-    chain of more than `_SKIP_LIMIT` consecutive tags. Iterative, and its stack
-    is bounded by `_SKIP_LIMIT`."""
+    chain of more than `_SKIP_LIMIT` consecutive tags. Iterative; its stack
+    holds at most `_SKIP_LIMIT` + 1 small entries."""
     n = len(buf)
-    # Open levels: ["def", items still owed], ["iarr", 0], ["imap", items
-    # seen], or ["istr", major]. The bottom entry is the item itself, so
-    # container nesting is len(stack) - 1.
+    # Open containers: ["def", items still owed], ["iarr", 0] or ["imap",
+    # items seen]. The bottom entry is the item itself, so container nesting
+    # is len(stack) - 1. An indefinite STRING is not a container: its chunks
+    # are scanned inline, as `Reader.skipIndefiniteChunks` does, and cost no
+    # nesting.
     stack = [["def", 1]]
     chain = 0   # consecutive tags just read; their payload settles the parent
 
@@ -279,7 +300,7 @@ def _item_end(buf, pos):
             raise ValueError("truncated CBOR item")
         ib = buf[pos]
         pos += 1
-        major, ai = ib >> 5, ib & 0x1f
+        major = ib >> 5
         if ib == 0xff:
             if top[0] == "def" or chain:
                 raise ValueError("break byte outside an indefinite-length item")
@@ -287,11 +308,7 @@ def _item_end(buf, pos):
                 raise ValueError("indefinite-length map ends after a key")
             stack.pop()
             continue
-        if top[0] == "istr":
-            if major != top[1] or ai == 31:
-                raise ValueError(f"indefinite-length string contains a chunk of "
-                                 f"major {major}")
-        elif major == 6:
+        if major == 6:
             chain += 1
             if chain > _SKIP_LIMIT:
                 raise ValueError(f"tag chain longer than the skip bound ({_SKIP_LIMIT})")
@@ -301,21 +318,23 @@ def _item_end(buf, pos):
                 top[1] -= 1
             else:
                 top[1] += 1
-        if ai < 24:
-            arg = ai
-        elif ai <= 27:
-            width = 1 << (ai - 24)
-            if pos + width > n:
-                raise ValueError("truncated CBOR head")
-            arg = int.from_bytes(buf[pos:pos + width], "big")
-            pos += width
-        elif ai == 31 and major in (2, 3, 4, 5):
-            arg = None
-        else:
-            raise ValueError(f"malformed CBOR head 0x{ib:02x}")
+        arg, pos = _head(buf, pos, ib)
         if major in (2, 3):
             if arg is None:
-                push(["istr", major])
+                while True:
+                    if pos >= n:
+                        raise ValueError("truncated CBOR item")
+                    c = buf[pos]
+                    pos += 1
+                    if c == 0xff:
+                        break
+                    if c >> 5 != major or (c & 0x1f) == 31:
+                        raise ValueError(f"indefinite-length string contains a "
+                                         f"chunk of major {c >> 5}")
+                    length, pos = _head(buf, pos, c)
+                    if length > n - pos:
+                        raise ValueError("truncated CBOR string")
+                    pos += length
             elif arg > n - pos:
                 raise ValueError("truncated CBOR string")
             else:

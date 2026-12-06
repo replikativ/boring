@@ -328,24 +328,26 @@ fn resolve_stringrefs(v: &Value, ns: &mut Option<Namespace>) -> Result<Value, St
 // the file. It is metadata, never data; a reader that returns it reads N
 // records as N+1.
 //
-// THE FOOTER THIS READER DROPS IS EXACTLY THE ONE BORING'S WRITER EMITS, the
-// frame `seal-index!` appends, recognised on bytes the way boring's
-// `decode-seq` recognises it first (`boring.frame/footer-start`):
+// THE FOOTER THIS READER DROPS is any final top-level item that passes the
+// byte check for the frame `seal-index!` appends -- the check boring's
+// `decode-seq` makes first (`boring.frame/footer-start`):
 //
 // - THE CANDIDATE is found from the end, on bytes alone: trailer `0x48` and a
 //   pointer p before it, the frame prefix and a 6-to-15 payload head at p, and
 //   a structural walk from p, with boring's checks and bounds, ending exactly
 //   at EOF. A malformed or too deeply nested item at p is an error, as in
-//   boring. Nothing is decoded, so a forged frame cannot make this allocate.
+//   boring. Nothing is decoded: the footer's payload is never materialised,
+//   and the walk's own storage is bounded by the skip limit.
 // - THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are
 //   decoded from the start; when one would START at p, reading stops and the
 //   frame is never decoded. An item spanning p is ordinary data.
-// - A FRAME ENCODED ANY OTHER WAY IS RETURNED AS AN ITEM. boring's
-//   `decode-seq` also has a decoded test (`boring.frame/index-frame?`) that
-//   can drop a last item spelled differently -- an indefinite-length payload,
-//   a frame inside tag 256 -- but matching it means reproducing boring's
-//   semantic decode. boring's writer never emits those spellings, so this
-//   reader does not try.
+// - EVERY OTHER ITEM IS DECODED AS USUAL, with this reader's tag handling,
+//   stringref resolution and errors -- including a frame spelled in a way the
+//   byte check does not accept. boring's `decode-seq` also has a decoded test
+//   (`boring.frame/index-frame?`) that can drop a last item spelled
+//   differently -- an indefinite-length payload, a frame inside tag 256 -- but
+//   matching it means reproducing boring's semantic decode. boring's writer
+//   never emits those spellings, so this reader does not try.
 //
 // Concatenated sealed files: the final pointer is relative to the start of
 // the LAST file. For two copies of one sealed file -- the case tested -- it
@@ -364,7 +366,9 @@ const FRAME_PREFIX: &[u8] = b"\xd8\x1b\x82\x6cboring/index";
 /// map does -- mirrored from `Reader.skipStructural`.
 const SKIP_LIMIT: usize = 1024;
 
-/// An open level of the structural walk.
+/// An open container of the structural walk. An indefinite STRING is not
+/// one: its chunks are scanned inline, as `Reader.skipIndefiniteChunks` does,
+/// and cost no nesting.
 enum Level {
     /// A definite container: items still owed.
     Def(u64),
@@ -372,17 +376,30 @@ enum Level {
     IArr,
     /// An indefinite map: items seen, so a break after a key is refused.
     IMap(u64),
-    /// An indefinite string of this major type: only definite chunks of the
-    /// same major may follow.
-    IStr(u8),
+}
+
+/// The argument of head byte `ib`, whose extra bytes start at `pos`: the
+/// argument (None for an indefinite length) and the position after the head.
+fn head(buf: &[u8], pos: usize, ib: u8) -> Result<(Option<u64>, usize), String> {
+    let (major, ai) = (ib >> 5, ib & 0x1f);
+    match ai {
+        0..=23 => Ok((Some(ai as u64), pos)),
+        24..=27 => {
+            let w = 1usize << (ai - 24);
+            let bytes = buf.get(pos..pos + w).ok_or("truncated CBOR head")?;
+            Ok((Some(bytes.iter().fold(0u64, |acc, b| (acc << 8) | *b as u64)), pos + w))
+        }
+        31 if (2..=5).contains(&major) => Ok((None, pos)),
+        _ => Err(format!("malformed CBOR head 0x{ib:02x}")),
+    }
 }
 
 /// Where the item starting at `pos` ends, walking heads only. Refuses what
 /// boring's structural skip (`Reader.skipFrom`) refuses: truncation, reserved
 /// heads, a stray break, a wrong chunk in an indefinite string, an indefinite
 /// map ending after a key, more than `SKIP_LIMIT` nested containers and a
-/// chain of more than `SKIP_LIMIT` tags. Iterative; the stack is bounded by
-/// `SKIP_LIMIT`.
+/// chain of more than `SKIP_LIMIT` tags. Iterative; the stack holds at most
+/// `SKIP_LIMIT + 1` entries.
 fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
     let n = buf.len();
     // The bottom entry is the item itself, so nesting is `stack.len() - 1`.
@@ -404,7 +421,7 @@ fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
         }
         let ib = *buf.get(pos).ok_or("truncated CBOR item")?;
         pos += 1;
-        let (major, ai) = (ib >> 5, ib & 0x1f);
+        let major = ib >> 5;
         if ib == 0xff {
             match top {
                 _ if chain > 0 => {
@@ -419,41 +436,39 @@ fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
             stack.pop();
             continue;
         }
-        match top {
-            Level::IStr(m) => {
-                if major != *m || ai == 31 {
-                    return Err(format!("indefinite-length string contains a chunk of major {major}"));
-                }
+        if major == 6 {
+            chain += 1;
+            if chain > SKIP_LIMIT {
+                return Err(format!("tag chain longer than the skip bound ({SKIP_LIMIT})"));
             }
-            _ if major == 6 => {
-                chain += 1;
-                if chain > SKIP_LIMIT {
-                    return Err(format!("tag chain longer than the skip bound ({SKIP_LIMIT})"));
-                }
+        } else {
+            chain = 0;
+            match top {
+                Level::Def(k) => *k -= 1,
+                Level::IMap(seen) => *seen += 1,
+                Level::IArr => {}
             }
-            Level::Def(k) => {
-                chain = 0;
-                *k -= 1
-            }
-            Level::IMap(seen) => {
-                chain = 0;
-                *seen += 1
-            }
-            Level::IArr => chain = 0,
         }
-        let arg: Option<u64> = match ai {
-            0..=23 => Some(ai as u64),
-            24..=27 => {
-                let w = 1usize << (ai - 24);
-                let bytes = buf.get(pos..pos + w).ok_or("truncated CBOR head")?;
-                pos += w;
-                Some(bytes.iter().fold(0u64, |acc, b| (acc << 8) | *b as u64))
-            }
-            31 if (2..=5).contains(&major) => None,
-            _ => return Err(format!("malformed CBOR head 0x{ib:02x}")),
-        };
+        let (arg, next) = head(buf, pos, ib)?;
+        pos = next;
         match (major, arg) {
-            (2 | 3, None) => push(&mut stack, Level::IStr(major))?,
+            (2 | 3, None) => loop {
+                let c = *buf.get(pos).ok_or("truncated CBOR item")?;
+                pos += 1;
+                if c == 0xff {
+                    break;
+                }
+                if c >> 5 != major || c & 0x1f == 31 {
+                    return Err(format!("indefinite-length string contains a chunk of major {}", c >> 5));
+                }
+                let (len, next) = head(buf, pos, c)?;
+                pos = next;
+                let len = len.unwrap_or(0);
+                if len > (n - pos) as u64 {
+                    return Err("truncated CBOR string".into());
+                }
+                pos += len as usize;
+            },
             (2 | 3, Some(len)) => {
                 if len > (n - pos) as u64 {
                     return Err("truncated CBOR string".into());
@@ -542,6 +557,12 @@ fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec
         m.extend_from_slice(&[0, 0, 0, 0]);
         m
     };
+    // 1022 one-element arrays around an empty indefinite string of `head`.
+    let nested2 = |head: u8| -> Vec<u8> {
+        let mut m = vec![0x81u8; 1022];
+        m.extend_from_slice(&[head, 0xff, 0, 0, 0, 0]);
+        m
+    };
     let p = u64::from_be_bytes(fixture[fixture.len() - 8..].try_into().unwrap()) as usize;
     let indefinite = [&fixture[..p + 16], &[0x9f][..], &fixture[p + 17..], &[0xff][..]].concat();
     let zeros = [0u8; 5];
@@ -581,6 +602,10 @@ fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec
         // An empty definite array opens no level, an empty definite map does.
         ("empty array at the skip bound", frame(&nested(0x81, 1022, 0x80), 0), Want::Items(vec![])),
         ("empty map past the skip bound", frame(&nested(0x81, 1022, 0xa0), 0), Want::Error),
+        // An indefinite STRING is not a container: its chunks are scanned
+        // inline and cost no nesting, so one at the bound is accepted.
+        ("indefinite byte string at the skip bound", frame(&nested2(0x5f), 0), Want::Items(vec![])),
+        ("indefinite text string at the skip bound", frame(&nested2(0x7f), 0), Want::Items(vec![])),
         // Consecutive tags: 1024 accepted, 1025 refused.
         ("tag chain at the skip bound", frame(&nested(0xc6, 1024, 0x00), 0), Want::Items(vec![])),
         ("tag chain past the skip bound", frame(&nested(0xc6, 1025, 0x00), 0), Want::Error),

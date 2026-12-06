@@ -270,6 +270,12 @@ def footer_edge_cases(fixture):
          frame(b"\x81" * 1022 + b"\x80" + b"\x00" * 4, 0), []),
         ("empty map past the skip bound",
          frame(b"\x81" * 1022 + b"\xa0" + b"\x00" * 4, 0), "raises"),
+        # An indefinite STRING is not a container: its chunks are scanned
+        # inline and cost no nesting, so one at the bound is accepted.
+        ("indefinite byte string at the skip bound",
+         frame(b"\x81" * 1022 + b"\x5f\xff" + b"\x00" * 4, 0), []),
+        ("indefinite text string at the skip bound",
+         frame(b"\x81" * 1022 + b"\x7f\xff" + b"\x00" * 4, 0), []),
         # Consecutive tags: 1024 accepted, 1025 refused.
         ("tag chain at the skip bound",
          frame(b"\xc6" * 1024 + b"\x00" + b"\x00" * 4, 0), []),
