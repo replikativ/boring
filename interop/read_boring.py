@@ -213,7 +213,8 @@ def load(fp):
 #   3. the bytes at p are the frame's fixed prefix -- tag 27, a 2-array, the
 #      text "boring/index" -- and a payload array head of 6 to 15 elements;
 #   4. the item starting at p ends exactly at the end of the file, found by
-#      walking heads. A malformed item there RAISES, as it does in boring.
+#      walking heads with boring's structural checks and bounds. A malformed
+#      or too deeply nested item there RAISES, as it does in boring.
 #
 # THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are read
 # from the start; when one would START at p, the rest of the file is the frame
@@ -236,19 +237,35 @@ _FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
 _FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
 
 
+# boring's structural-skip bound (`Reader.skipLimit`, at the default
+# `maxDepth`): at most this many open containers, and at most this many
+# consecutive tags. An EMPTY definite array opens no level; an empty definite
+# map does -- mirrored from `Reader.skipStructural` and `boring.reader/skip-from`.
+_SKIP_LIMIT = 1024
+
+
 def _item_end(buf, pos):
     """Where the CBOR item starting at `pos` ends, walking heads only.
 
     Checks what boring's structural skip (`Reader.skipFrom`) checks, and raises
     `ValueError` where it does: a truncated item, a reserved head, a break
     outside an indefinite-length item, a chunk of an indefinite-length string
-    that is not a definite string of the same major type, and an
-    indefinite-length map that ends after a key. Iterative, so a deeply nested
-    item cannot exhaust Python's stack."""
+    that is not a definite string of the same major type, an indefinite-length
+    map that ends after a key, more than `_SKIP_LIMIT` nested containers, and a
+    chain of more than `_SKIP_LIMIT` consecutive tags. Iterative, and its stack
+    is bounded by `_SKIP_LIMIT`."""
     n = len(buf)
     # Open levels: ["def", items still owed], ["iarr", 0], ["imap", items
-    # seen], or ["istr", major].
+    # seen], or ["istr", major]. The bottom entry is the item itself, so
+    # container nesting is len(stack) - 1.
     stack = [["def", 1]]
+    chain = 0   # consecutive tags just read; their payload settles the parent
+
+    def push(level):
+        stack.append(level)
+        if len(stack) - 1 > _SKIP_LIMIT:
+            raise ValueError(f"nesting deeper than the skip bound ({_SKIP_LIMIT})")
+
     while stack:
         top = stack[-1]
         if top[0] == "def" and top[1] == 0:
@@ -260,7 +277,7 @@ def _item_end(buf, pos):
         pos += 1
         major, ai = ib >> 5, ib & 0x1f
         if ib == 0xff:
-            if top[0] == "def":
+            if top[0] == "def" or chain:
                 raise ValueError("break byte outside an indefinite-length item")
             if top[0] == "imap" and top[1] % 2:
                 raise ValueError("indefinite-length map ends after a key")
@@ -270,10 +287,16 @@ def _item_end(buf, pos):
             if major != top[1] or ai == 31:
                 raise ValueError(f"indefinite-length string contains a chunk of "
                                  f"major {major}")
-        elif top[0] == "def":
-            top[1] -= 1
+        elif major == 6:
+            chain += 1
+            if chain > _SKIP_LIMIT:
+                raise ValueError(f"tag chain longer than the skip bound ({_SKIP_LIMIT})")
         else:
-            top[1] += 1
+            chain = 0
+            if top[0] == "def":
+                top[1] -= 1
+            else:
+                top[1] += 1
         if ai < 24:
             arg = ai
         elif ai <= 27:
@@ -288,18 +311,19 @@ def _item_end(buf, pos):
             raise ValueError(f"malformed CBOR head 0x{ib:02x}")
         if major in (2, 3):
             if arg is None:
-                stack.append(["istr", major])
+                push(["istr", major])
             elif arg > n - pos:
                 raise ValueError("truncated CBOR string")
             else:
                 pos += arg
         elif major == 4:
-            stack.append(["iarr", 0] if arg is None else ["def", arg])
+            if arg is None:
+                push(["iarr", 0])
+            elif arg:
+                push(["def", arg])
         elif major == 5:
-            stack.append(["imap", 0] if arg is None else ["def", 2 * arg])
-        elif major == 6:
-            stack.append(["def", 1])
-        # majors 0, 1 and 7 carry nothing past their head
+            push(["imap", 0] if arg is None else ["def", 2 * arg])
+        # a tag's payload is the next head; majors 0, 1 and 7 end here
     return pos
 
 

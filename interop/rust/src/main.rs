@@ -333,8 +333,9 @@ fn resolve_stringrefs(v: &Value, ns: &mut Option<Namespace>) -> Result<Value, St
 //
 // - THE CANDIDATE is found from the end, on bytes alone: trailer `0x48` and a
 //   pointer p before it, the frame prefix and a 6-to-15 payload head at p, and
-//   a structural walk from p ending exactly at EOF. A malformed item at p is
-//   an error, as in boring. Nothing is decoded, so a forged frame cannot make
+//   a structural walk from p, with boring's checks and bounds, ending exactly
+//   at EOF. A malformed or too deeply nested item at p is an error, as in
+//   boring. Nothing is decoded, so a forged frame cannot make
 //   this allocate.
 // - THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are
 //   decoded from the start; when one would START at p, reading stops and the
@@ -349,9 +350,15 @@ fn resolve_stringrefs(v: &Value, ns: &mut Option<Namespace>) -> Result<Value, St
 /// `boring/index`. A payload array head of 6 to 15 elements follows.
 const FRAME_PREFIX: &[u8] = b"\xd8\x1b\x82\x6cboring/index";
 
+/// boring's structural-skip bound (`Reader.skipLimit` at the default
+/// `maxDepth`): at most this many open containers, and at most this many
+/// consecutive tags. An EMPTY definite array opens no level; an empty definite
+/// map does -- mirrored from `Reader.skipStructural`.
+const SKIP_LIMIT: usize = 1024;
+
 /// An open level of the structural walk.
 enum Level {
-    /// A definite container or tag: items still owed.
+    /// A definite container: items still owed.
     Def(u64),
     /// An indefinite array.
     IArr,
@@ -364,11 +371,24 @@ enum Level {
 
 /// Where the item starting at `pos` ends, walking heads only. Refuses what
 /// boring's structural skip (`Reader.skipFrom`) refuses: truncation, reserved
-/// heads, a stray break, a wrong chunk in an indefinite string, and an
-/// indefinite map ending after a key. Iterative, so depth cannot overflow.
+/// heads, a stray break, a wrong chunk in an indefinite string, an indefinite
+/// map ending after a key, more than `SKIP_LIMIT` nested containers and a
+/// chain of more than `SKIP_LIMIT` tags. Iterative; the stack is bounded by
+/// `SKIP_LIMIT`.
 fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
     let n = buf.len();
+    // The bottom entry is the item itself, so nesting is `stack.len() - 1`.
     let mut stack = vec![Level::Def(1)];
+    // Consecutive tags just read. A tag owes its payload, and the payload's
+    // head settles the parent, so a tag opens no level.
+    let mut chain = 0usize;
+    fn push(stack: &mut Vec<Level>, level: Level) -> Result<(), String> {
+        stack.push(level);
+        if stack.len() - 1 > SKIP_LIMIT {
+            return Err(format!("nesting deeper than the skip bound ({SKIP_LIMIT})"));
+        }
+        Ok(())
+    }
     while let Some(top) = stack.last_mut() {
         if let Level::Def(0) = top {
             stack.pop();
@@ -379,6 +399,9 @@ fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
         let (major, ai) = (ib >> 5, ib & 0x1f);
         if ib == 0xff {
             match top {
+                _ if chain > 0 => {
+                    return Err("break byte outside an indefinite-length item".into())
+                }
                 Level::Def(_) => return Err("break byte outside an indefinite-length item".into()),
                 Level::IMap(seen) if *seen % 2 == 1 => {
                     return Err("indefinite-length map ends after a key".into())
@@ -394,9 +417,21 @@ fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
                     return Err(format!("indefinite-length string contains a chunk of major {major}"));
                 }
             }
-            Level::Def(k) => *k -= 1,
-            Level::IMap(seen) => *seen += 1,
-            Level::IArr => {}
+            _ if major == 6 => {
+                chain += 1;
+                if chain > SKIP_LIMIT {
+                    return Err(format!("tag chain longer than the skip bound ({SKIP_LIMIT})"));
+                }
+            }
+            Level::Def(k) => {
+                chain = 0;
+                *k -= 1
+            }
+            Level::IMap(seen) => {
+                chain = 0;
+                *seen += 1
+            }
+            Level::IArr => chain = 0,
         }
         let arg: Option<u64> = match ai {
             0..=23 => Some(ai as u64),
@@ -410,19 +445,19 @@ fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
             _ => return Err(format!("malformed CBOR head 0x{ib:02x}")),
         };
         match (major, arg) {
-            (2 | 3, None) => stack.push(Level::IStr(major)),
+            (2 | 3, None) => push(&mut stack, Level::IStr(major))?,
             (2 | 3, Some(len)) => {
                 if len > (n - pos) as u64 {
                     return Err("truncated CBOR string".into());
                 }
                 pos += len as usize;
             }
-            (4, None) => stack.push(Level::IArr),
-            (4, Some(k)) => stack.push(Level::Def(k)),
-            (5, None) => stack.push(Level::IMap(0)),
-            (5, Some(k)) => stack.push(Level::Def(k.saturating_mul(2))),
-            (6, _) => stack.push(Level::Def(1)),
-            _ => {} // majors 0, 1 and 7 carry nothing past their head
+            (4, None) => push(&mut stack, Level::IArr)?,
+            (4, Some(0)) => {}
+            (4, Some(k)) => push(&mut stack, Level::Def(k))?,
+            (5, None) => push(&mut stack, Level::IMap(0))?,
+            (5, Some(k)) => push(&mut stack, Level::Def(k.saturating_mul(2)))?,
+            _ => {} // a tag's payload is the next head; 0, 1 and 7 end here
         }
     }
     Ok(pos)
@@ -527,6 +562,16 @@ fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec
             frame_body(&[0x86, 0xbf, 0x00, 0xff, 0, 0, 0, 0], 0),
             None,
         ),
+        // 1024 open containers: the frame's pair and payload are two, so 1022
+        // more are accepted (frame consumed, no items) and 1023 refused.
+        ("nesting at the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0; 5][..]].concat(), 0), Some(vec![])),
+        ("nesting past the skip bound", frame_body(&[&[0x86][..], &[0x81; 1023][..], &[0; 5][..]].concat(), 0), None),
+        // An empty definite array opens no level, an empty definite map does.
+        ("empty array at the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0x80, 0, 0, 0, 0][..]].concat(), 0), Some(vec![])),
+        ("empty map past the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0xa0, 0, 0, 0, 0][..]].concat(), 0), None),
+        // Consecutive tags: 1024 accepted, 1025 refused.
+        ("tag chain at the skip bound", frame_body(&[&[0x86][..], &[0xc6; 1024][..], &[0; 5][..]].concat(), 0), Some(vec![])),
+        ("tag chain past the skip bound", frame_body(&[&[0x86][..], &[0xc6; 1025][..], &[0; 5][..]].concat(), 0), None),
         // The byte test fails; the decoded last item is still the frame.
         ("indefinite-length frame payload", indefinite, Some(seq_want.to_vec())),
     ]
@@ -874,7 +919,7 @@ fn main() -> ExitCode {
     if failures.is_empty() {
         println!(
             "ok — 22 values read from boring's CBOR by Rust/ciborium, \
-             a 3-item write-seq! sequence and 5 footer edge cases"
+             a 3-item write-seq! sequence and 11 footer edge cases"
         );
         ExitCode::SUCCESS
     } else {

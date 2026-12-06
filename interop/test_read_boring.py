@@ -239,6 +239,24 @@ def footer_edge_cases(fixture):
          FRAME_PREFIX + b"\x86\x5f\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
         ("indefinite map ending after a key",
          FRAME_PREFIX + b"\x86\xbf\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
+        # boring's skip bound: 1024 open containers. The frame's own [name,
+        # payload] pair and payload array are two, so 1022 more one-element
+        # arrays are accepted -- the frame is consumed, no items -- and 1023
+        # are refused.
+        ("nesting at the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\x00" * 5 + ptr(0), []),
+        ("nesting past the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\x81" * 1023 + b"\x00" * 5 + ptr(0), "raises"),
+        # An EMPTY definite array opens no level, an empty definite map does.
+        ("empty array at the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\x80" + b"\x00" * 4 + ptr(0), []),
+        ("empty map past the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\xa0" + b"\x00" * 4 + ptr(0), "raises"),
+        # Consecutive tags: 1024 accepted, 1025 refused.
+        ("tag chain at the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\xc6" * 1024 + b"\x00" * 5 + ptr(0), []),
+        ("tag chain past the skip bound",
+         FRAME_PREFIX + b"\x86" + b"\xc6" * 1025 + b"\x00" * 5 + ptr(0), "raises"),
         # The fixture with its frame's payload written indefinite-length. The
         # byte test fails, the decoded last item is still the frame.
         ("indefinite-length frame payload", indefinite, SEQ_EXPECTED),

@@ -257,8 +257,11 @@ alone:
 2. `p` lies before those 9 bytes.
 3. The bytes at `p` are the frame prefix `d8 1b 82 6c "boring/index"` and a
    payload array head of 6 to 15 elements (`0x86`–`0x8f`).
-4. Walking CBOR heads from `p` ends exactly at the end of the file. A
-   malformed item at `p` is an error, as it is in boring.
+4. Walking CBOR heads from `p` ends exactly at the end of the file. The walk
+   applies boring's structural checks and its bounds: at most 1024 nested
+   containers (an empty definite array does not count, an empty map does)
+   and at most 1024 consecutive tags. A malformed or too deeply nested item
+   at `p` is an error, as it is in boring.
 
 Then the items are read from the start. When an item would start at `p`, the
 rest of the file is the frame: reading stops, and the frame is never decoded.
