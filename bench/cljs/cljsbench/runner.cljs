@@ -7,6 +7,7 @@
             [boring.canonical-parity-test]
             [boring.cljs-index-test]
             [boring.cljs-writer-opts-test]
+            [boring.colon-symbol-test]
             [boring.conformance-test]
             [boring.generative-test]
             [boring.golden-test]
@@ -44,6 +45,7 @@
                'boring.canonical-parity-test
                'boring.cljs-index-test
                'boring.cljs-writer-opts-test
+               'boring.colon-symbol-test
                'boring.conformance-test 'boring.generative-test 'boring.golden-test
                'boring.handler-failure-test
                'boring.option-matrix-test 'boring.reserved-tag-test

@@ -622,6 +622,17 @@
     (throw (ex-info (str "boring: no encoding for " (class-name v))
                     {:type :boring/unsupported-type :class (class-name v)}))))
 
+(defn- colon-symbol
+  "`Writer.colonSymbol`: a symbol whose text starts with ':' would read back as
+  the keyword with the same spelling, so it is refused."
+  [s]
+  (err "unsupported-type"
+       (str "boring: cannot encode the symbol " s " -- its text starts with"
+            " ':', which tag 39 reserves for keywords, so it would decode as the"
+            " keyword " s ". Such a symbol is not readable as a symbol in"
+            " Clojure or EDN either; use a keyword or a string.")
+       :class "clojure.lang.Symbol"))
+
 (defn- emit-body!
   "`writeValueInner`: one value, in the JVM's dispatch order."
   [^ByteArrayOutputStream out v]
@@ -634,7 +645,10 @@
       (instance? Double v) (double! out v)
       (boolean? v) (u8! out (if v 0xf5 0xf4))
       (instance? Float v) (float! out v)
-      (symbol? v) (do (head! out 6 39) (text! out (str v)))
+      (symbol? v) (let [s (str v)]
+                    (when (and (pos? (count s)) (= \: (.charAt s 0)))
+                      (throw (colon-symbol s)))
+                    (head! out 6 39) (text! out s))
       (= c byte-array-class) (bytes! out v)
       :else
       (if-let [{:keys [tag writer]} (get-in *registry* [:writers c])]

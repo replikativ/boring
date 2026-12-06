@@ -222,6 +222,28 @@ These are reasons to test your actual cross-platform values. The conformance
 suite is not a guarantee that every accepted CBOR document has identical
 behaviour on both hosts.
 
+### Symbols whose text starts with `:`
+
+Tag 39 carries keywords and symbols as one text string and tells them apart
+by a leading `:`. A symbol whose printed text starts with `:` would therefore
+decode as the keyword with the same spelling. That covers a name starting
+with `:`, as in `(symbol ":score")`, and a namespace starting with `:`, as in
+`(symbol ":a" "b")`, which prints `:a/b`. Neither is valid EDN or Clojure
+syntax: `(read-string (pr-str (symbol ":score")))` is the keyword `:score`
+too.
+
+The writers refuse such a symbol with `:boring/unsupported-type` on the JVM,
+ClojureScript and Jolt, as they refuse other values they cannot represent.
+`:encode-fallback` is not consulted, as for a sorted map with a custom
+comparator: the type is supported, this value is not. A `:` elsewhere in a
+symbol, as in `a:b` or `(symbol "a" ":b")`, is unaffected. Keywords are
+unaffected, including `(keyword ":x")`, which is written as `::x` and reads
+back as itself.
+
+No valid value changes bytes. Data written by earlier versions that holds
+such a symbol already decodes as the keyword, and still does: the reader is
+unchanged.
+
 ### Types with no registered tag
 
 Characters and periods use the named frames above. Arbitrary JVM classes,

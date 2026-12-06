@@ -23,6 +23,16 @@ here.
   before writers. The Python and Rust reference readers unwrap the marker to a
   plain list.
 
+- **A symbol whose text starts with `:` is refused at write time.**
+  `(symbol ":score")` was written as tag 39 `":score"`, the bytes of the keyword
+  `:score`, and read back as that keyword. A namespace starting with `:`, as in
+  `(symbol ":a" "b")`, did the same. Neither is valid EDN or Clojure syntax.
+  The JVM, ClojureScript and Jolt writers now raise `:boring/unsupported-type`
+  for such a symbol. No valid value changes bytes. Keywords, including
+  `(keyword ":x")`, and symbols with a `:` elsewhere are unaffected. Old data
+  holding such a symbol already decoded as the keyword and still does. See
+  [doc/COMPATIBILITY.md](doc/COMPATIBILITY.md).
+
 ### Added
 
 - **Jolt covers what the JVM does.**
