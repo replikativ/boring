@@ -135,10 +135,10 @@ def check_sequence(failures):
     if loads_seq(raw[:tail_ptr]) != items:
         failures.append("the unsealed prefix reads differently from the sealed file")
 
-    # Two sealed batches back to back. The final pointer is relative to the
-    # start of the LAST batch, so it does not name the final frame's offset:
-    # no frame is stripped, and both come back as items -- exactly as boring's
-    # decode-seq reports it.
+    # Two copies of the sealed fixture back to back. The final pointer is
+    # relative to the start of the LAST copy, so it names the FIRST frame,
+    # which does not end at EOF: no frame is stripped, and both come back as
+    # items -- exactly as boring's decode-seq reports it.
     twice = loads_seq(raw + raw)
     if len(twice) != 2 * len(SEQ_EXPECTED) + 2:
         failures.append(f"concatenated batches: expected {2 * len(SEQ_EXPECTED) + 2}"
@@ -210,56 +210,90 @@ EXPECTED = {
 FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
 
 
+def is_frame_record(x):
+    return isinstance(x, Record) and x.type_name == "boring/index"
+
+
 def footer_edge_cases(fixture):
-    """Byte strings at the edges of footer recognition, each with what
-    boring's own `decode-seq` returns for it: a list of items, or "raises".
-    Mirrored in interop/rust/src/main.rs; boring's answers were checked on the
-    JVM when these were written."""
+    """Byte strings at the edges of footer recognition, each with what this
+    reader must return: a list of items, "raises", or a check function
+    returning an error string or None. Mirrored in interop/rust/src/main.rs.
+
+    Where boring's own `decode-seq` differs, the case says so: this reader
+    drops exactly the footer boring's writer emits (see read_boring.py)."""
     ptr = lambda off: b"\x48" + off.to_bytes(8, "big")
-    # The frame's payload head is the byte after the 16-byte prefix.
     p = int.from_bytes(fixture[-8:], "big")
-    indefinite = fixture[:p + 16] + b"\x9f" + fixture[p + 17:] + b"\xff"
+
+    def frame(members, off):
+        """A frame at the start of the file: prefix, six-member payload head,
+        the first five members' bytes, then the pointer."""
+        return FRAME_PREFIX + b"\x86" + members + ptr(off)
+
+    def one_frame_item(got):
+        if len(got) == 1 and is_frame_record(got[0]):
+            return None
+        return f"expected one boring/index record, got {got!r}"
+
+    def fixture_plus_frame(got):
+        if len(got) != 4 or not is_frame_record(got[3]):
+            return f"expected 3 items and the frame, got {len(got)} items"
+        return deep_mismatch("items", SEQ_EXPECTED, got[:3])
+
+    zeros = b"\x00" * 5
     return [
         # A 31-byte byte string whose content IS a complete frame pointing at
         # offset 2, ending at EOF. The candidate is real, but no top-level item
-        # starts at 2, so it is data: one item, the byte string.
+        # starts at 2, so it is data: one item, the byte string. (boring: same)
         ("frame inside a byte string",
-         b"\x58\x1f" + FRAME_PREFIX + b"\x86" + b"\x00" * 5 + ptr(2),
-         [FRAME_PREFIX + b"\x86" + b"\x00" * 5 + ptr(2)]),
-        # A frame whose last payload member is an ARRAY holding the pointer. The
-        # byte test passes -- the file still ends in 0x48 and the pointer -- and
-        # the frame starts at a top-level boundary, so it is the footer.
+         b"\x58\x1f" + FRAME_PREFIX + b"\x86" + zeros + ptr(2),
+         [FRAME_PREFIX + b"\x86" + zeros + ptr(2)]),
+        # The last payload member is an ARRAY holding the pointer. The byte
+        # test passes and the frame starts at a top-level boundary, so it is
+        # the footer. (boring: same)
         ("pointer nested in the payload",
-         b"\x00" + FRAME_PREFIX + b"\x86" + b"\x00" * 5 + b"\x81" + ptr(1),
-         [0]),
-        # Malformed candidates raise, as boring's structural skip does: an
-        # indefinite byte string holding an integer chunk, and an indefinite
-        # map that ends after a key.
+         b"\x00" + FRAME_PREFIX + b"\x86" + zeros + b"\x81" + ptr(1), [0]),
+        # Malformed candidates raise, as boring's structural skip does.
         ("indefinite string with a wrong chunk",
-         FRAME_PREFIX + b"\x86\x5f\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
+         frame(b"\x5f\x00\xff" + b"\x00" * 4, 0), "raises"),
         ("indefinite map ending after a key",
-         FRAME_PREFIX + b"\x86\xbf\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
+         frame(b"\xbf\x00\xff" + b"\x00" * 4, 0), "raises"),
         # boring's skip bound: 1024 open containers. The frame's own [name,
         # payload] pair and payload array are two, so 1022 more one-element
         # arrays are accepted -- the frame is consumed, no items -- and 1023
         # are refused.
         ("nesting at the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\x00" * 5 + ptr(0), []),
+         frame(b"\x81" * 1022 + b"\x00" + b"\x00" * 4, 0), []),
         ("nesting past the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\x81" * 1023 + b"\x00" * 5 + ptr(0), "raises"),
+         frame(b"\x81" * 1023 + b"\x00" + b"\x00" * 4, 0), "raises"),
         # An EMPTY definite array opens no level, an empty definite map does.
         ("empty array at the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\x80" + b"\x00" * 4 + ptr(0), []),
+         frame(b"\x81" * 1022 + b"\x80" + b"\x00" * 4, 0), []),
         ("empty map past the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\x81" * 1022 + b"\xa0" + b"\x00" * 4 + ptr(0), "raises"),
+         frame(b"\x81" * 1022 + b"\xa0" + b"\x00" * 4, 0), "raises"),
         # Consecutive tags: 1024 accepted, 1025 refused.
         ("tag chain at the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\xc6" * 1024 + b"\x00" * 5 + ptr(0), []),
+         frame(b"\xc6" * 1024 + b"\x00" + b"\x00" * 4, 0), []),
         ("tag chain past the skip bound",
-         FRAME_PREFIX + b"\x86" + b"\xc6" * 1025 + b"\x00" * 5 + ptr(0), "raises"),
-        # The fixture with its frame's payload written indefinite-length. The
-        # byte test fails, the decoded last item is still the frame.
-        ("indefinite-length frame payload", indefinite, SEQ_EXPECTED),
+         frame(b"\xc6" * 1025 + b"\x00" + b"\x00" * 4, 0), "raises"),
+        # boring's decode-seq gives the same answer for every case above.
+        #
+        # FRAMES boring's WRITER NEVER EMITS are returned as items. boring's
+        # decode-seq may drop them through its decoded test; this reader
+        # documents that it does not.
+        #
+        # The fixture with its frame's payload array written indefinite-length:
+        # the file ends in 0xff, so the byte test fails. (boring: 3 items)
+        ("indefinite-length frame payload",
+         fixture[:p + 16] + b"\x9f" + fixture[p + 17:] + b"\xff",
+         fixture_plus_frame),
+        # A frame under tag 55799 (self-describe CBOR). (boring: 1 item, kept
+        # as a tagged value)
+        ("frame under tag 55799",
+         b"\xd9\xd9\xf7" + frame(zeros, 0), one_frame_item),
+        # A frame inside a tag-256 stringref namespace. (boring: 0 items --
+        # it unwraps the namespace and its decoded test drops the frame)
+        ("frame under tag 256",
+         b"\xd9\x01\x00" + frame(zeros, 0), one_frame_item),
     ]
 
 
@@ -276,6 +310,11 @@ def check_footer_edges(failures):
             detail = str(e)
         else:
             detail = None
+        if callable(want):
+            m = "raised: " + detail if got == "raises" else want(got)
+            if m:
+                failures.append(f"{name}: {m}")
+            continue
         if want == "raises" or got == "raises":
             if got != want:
                 failures.append(f"{name}: expected {want!r}, got {got!r}"

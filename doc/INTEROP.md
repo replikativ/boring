@@ -246,12 +246,11 @@ with no enclosing array. `loads` reads only the first. `loads_seq`, `load_seq`,
 
 By default `write-seq!` also seals an [offset index](INDEX.md) after the
 items: one more top-level item, `27(["boring/index", [..., data-end]])`. It is
-metadata, so a reader that returns it reads N records as N+1. The sequence
-readers drop it by boring's own rules, so they return the items boring's
-`decode-seq` returns.
+metadata, so a reader that returns it reads N records as N+1.
 
-First, a candidate offset `p` is found from the end of the file, on bytes
-alone:
+The sequence readers drop exactly the footer boring's writer emits. They
+recognise it on bytes, as the first check in boring's `decode-seq` does. A
+candidate offset `p` is found from the end of the file:
 
 1. The final 9 bytes are `0x48` and an 8-byte big-endian offset `p`.
 2. `p` lies before those 9 bytes.
@@ -268,20 +267,28 @@ rest of the file is the frame: reading stops, and the frame is never decoded.
 A candidate only counts at such a boundary. An item that spans `p` is data and
 is read whole; a 31-byte byte string can contain a complete frame.
 
-Last, the final item is also dropped if it decodes to a `boring/index` frame
-whose payload has 6 to 15 elements and ends in an 8-byte pointer to that
-item's own offset. That catches a payload array written with indefinite length,
-which ends the file in `0xff` and fails the byte checks. boring's writers do not
-produce it; boring's readers, and these, accept it.
+**A frame encoded any other way is returned as an item.** boring's
+`decode-seq` has a second, decoded test that can also drop a last item spelled
+differently, for example a frame whose payload array has indefinite length,
+or a frame inside a tag-256 stringref namespace. Matching that test would mean
+reproducing boring's semantic decode: which tags it keeps (55799) and which it
+unwraps (256), metadata wrappers, and reference errors. boring's writer never
+emits those spellings, so the reference readers do not try: they return such
+a frame as a `boring/index` record, where boring's `decode-seq` may drop it.
 
-When sealed files are concatenated, the final pointer is relative to the start
-of the last file. In the joined file it does not give the final frame's
-offset, so no check passes and every frame is returned as an item, as boring's
-`decode-seq` returns them. Because the frame is found from the end,
-`iter_load` reads the whole file before yielding.
+Concatenated sealed files: the final pointer is relative to the start of the
+last file, so in the joined file it does not give the final frame's offset.
+For two copies of the same sealed file, which the tests use, it names the
+first frame, which does not end at the end of the file: nothing is dropped,
+and both frames are returned as items, as boring's `decode-seq` returns them.
+That holds in general when the bytes the pointer lands on fail the prefix
+check or walk cleanly. If they pass the prefix check and the walk finds them
+malformed, the readers raise, as boring does. Because the frame is found from
+the end, `iter_load` reads the whole file before yielding.
 
-The tests pin each of these cases with literal bytes, in Python and in Rust,
-and boring's `decode-seq` gives the same answers.
+The tests pin each of these cases with literal bytes, in Python and in Rust.
+For the byte-level cases boring's `decode-seq` gives the same answers; the
+cases where it differs are marked in `interop/test_read_boring.py`.
 
 Run it yourself:
 
@@ -317,9 +324,8 @@ It reads every file as a sequence, by the rules listed under
 [Sequences](#sequences). `ciborium::from_reader` reads one item from a
 `&mut &[u8]` and leaves the slice after it, so a loop yields every item and its
 offset; the candidate frame is checked on bytes and skipped without being
-decoded. `Clj::Keyword`
-and `Clj::Str` are separate variants, so the keyword `:x` and the string `":x"`
-stay separate map keys.
+decoded. `Clj::Keyword` and `Clj::Str` are separate variants, so the keyword
+`:x` and the string `":x"` stay separate map keys.
 
 Two things it has to do that a naive reader will not, and both are worth
 knowing before you write your own:

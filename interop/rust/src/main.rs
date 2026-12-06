@@ -328,23 +328,31 @@ fn resolve_stringrefs(v: &Value, ns: &mut Option<Namespace>) -> Result<Value, St
 // the file. It is metadata, never data; a reader that returns it reads N
 // records as N+1.
 //
-// The rules are boring's own `decode-seq` (`boring.frame/footer-start` and
-// `index-frame?`), so this returns the items boring returns:
+// THE FOOTER THIS READER DROPS IS EXACTLY THE ONE BORING'S WRITER EMITS, the
+// frame `seal-index!` appends, recognised on bytes the way boring's
+// `decode-seq` recognises it first (`boring.frame/footer-start`):
 //
 // - THE CANDIDATE is found from the end, on bytes alone: trailer `0x48` and a
 //   pointer p before it, the frame prefix and a 6-to-15 payload head at p, and
 //   a structural walk from p, with boring's checks and bounds, ending exactly
 //   at EOF. A malformed or too deeply nested item at p is an error, as in
-//   boring. Nothing is decoded, so a forged frame cannot make
-//   this allocate.
+//   boring. Nothing is decoded, so a forged frame cannot make this allocate.
 // - THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are
 //   decoded from the start; when one would START at p, reading stops and the
 //   frame is never decoded. An item spanning p is ordinary data.
-// - THE FALLBACK: the LAST item is also dropped if it decodes to a
-//   `boring/index` frame whose 6-to-15 payload ends in an 8-byte pointer to
-//   its own offset. That catches a payload written indefinite-length, which
-//   ends the file in `0xff` and fails the byte test. boring's writers never
-//   produce it; boring's readers accept it.
+// - A FRAME ENCODED ANY OTHER WAY IS RETURNED AS AN ITEM. boring's
+//   `decode-seq` also has a decoded test (`boring.frame/index-frame?`) that
+//   can drop a last item spelled differently -- an indefinite-length payload,
+//   a frame inside tag 256 -- but matching it means reproducing boring's
+//   semantic decode. boring's writer never emits those spellings, so this
+//   reader does not try.
+//
+// Concatenated sealed files: the final pointer is relative to the start of
+// the LAST file. For two copies of one sealed file -- the case tested -- it
+// names the first frame, which does not end at EOF, so nothing is dropped. In
+// general that holds when the bytes it lands on fail the prefix test or walk
+// cleanly; if they pass the prefix test and walk malformed, this is an error,
+// as in boring.
 
 /// The fixed bytes a sealed frame starts with: tag 27, a 2-array, the text
 /// `boring/index`. A payload array head of 6 to 15 elements follows.
@@ -481,27 +489,9 @@ fn frame_start(bytes: &[u8]) -> Result<Option<usize>, String> {
     Ok(if item_end(bytes, p)? == n { Some(p) } else { None })
 }
 
-/// The fallback: the decoded last item, starting at `start`, is a frame.
-fn is_decoded_frame(start: usize, v: &Value) -> bool {
-    match v {
-        Value::Tag(27, inner) => match &**inner {
-            Value::Array(a) if a.len() == 2 => {
-                matches!(&a[0], Value::Text(s) if s == "boring/index")
-                    && matches!(&a[1], Value::Array(p)
-                        if (6..=15).contains(&p.len())
-                        && matches!(p.last(), Some(Value::Bytes(b))
-                            if b.len() == 8
-                            && u64::from_be_bytes(b[..].try_into().unwrap()) == start as u64))
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 /// A boring file as the values it holds: every item, stringrefs resolved per
-/// item (each opens its own namespace), the index frame dropped and, when it
-/// is found on bytes, never decoded.
+/// item (each opens its own namespace), the writer's index frame dropped
+/// without being decoded.
 fn read_seq(bytes: &[u8]) -> Result<Vec<Clj>, String> {
     let n = bytes.len();
     let frame_at = frame_start(bytes)?;
@@ -514,9 +504,6 @@ fn read_seq(bytes: &[u8]) -> Result<Vec<Clj>, String> {
         }
         let v: Value = ciborium::from_reader(&mut rest)
             .map_err(|e| format!("item at offset {start}: {e}"))?;
-        if rest.is_empty() && is_decoded_frame(start, &v) {
-            break;
-        }
         let r = resolve_stringrefs(&v, &mut None)
             .map_err(|e| format!("item at offset {start}: stringref resolution failed: {e}"))?;
         out.push(convert(&r));
@@ -524,56 +511,97 @@ fn read_seq(bytes: &[u8]) -> Result<Vec<Clj>, String> {
     Ok(out)
 }
 
-/// Byte strings at the edges of footer recognition, each with what boring's
-/// `decode-seq` returns: `Some(items)`, or `None` for an error. The same cases
-/// as `footer_edge_cases` in interop/test_read_boring.py.
-fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec<u8>, Option<Vec<Clj>>)> {
+/// What a footer edge case must produce.
+enum Want {
+    Items(Vec<Clj>),
+    Error,
+    Check(Box<dyn Fn(&[Clj]) -> Option<String>>),
+}
+
+fn is_frame_record(c: &Clj) -> bool {
+    match c {
+        Clj::Record(name, _) => name == "boring/index",
+        Clj::Other(_, inner) => is_frame_record(inner),
+        _ => false,
+    }
+}
+
+/// Byte strings at the edges of footer recognition, each with what this reader
+/// must return. The same cases as `footer_edge_cases` in
+/// interop/test_read_boring.py, where boring's own answers are noted.
+fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec<u8>, Want)> {
     let ptr = |off: u64| -> Vec<u8> { [&[0x48u8][..], &off.to_be_bytes()[..]].concat() };
-    let frame_body = |tail: &[u8], off: u64| -> Vec<u8> {
-        [FRAME_PREFIX, tail, &ptr(off)[..]].concat()
+    // A frame at the start of the file: prefix, six-member payload head, the
+    // given member bytes, then the pointer.
+    let frame = |members: &[u8], off: u64| -> Vec<u8> {
+        [FRAME_PREFIX, &[0x86][..], members, &ptr(off)[..]].concat()
     };
-    // The fixture with its frame's payload written indefinite-length.
+    let nested = |head: u8, k: usize, inner: u8| -> Vec<u8> {
+        let mut m = vec![head; k];
+        m.push(inner);
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m
+    };
     let p = u64::from_be_bytes(fixture[fixture.len() - 8..].try_into().unwrap()) as usize;
     let indefinite = [&fixture[..p + 16], &[0x9f][..], &fixture[p + 17..], &[0xff][..]].concat();
-    let in_bstr = frame_body(&[0x86, 0, 0, 0, 0, 0], 2);
+    let zeros = [0u8; 5];
+    let in_bstr = frame(&zeros, 2);
+    let one_frame_item = || -> Want {
+        Want::Check(Box::new(|got: &[Clj]| {
+            if got.len() == 1 && is_frame_record(&got[0]) {
+                None
+            } else {
+                Some(format!("expected one boring/index record, got {got:?}"))
+            }
+        }))
+    };
+    let first3 = seq_want.to_vec();
     vec![
         // A 31-byte byte string whose content IS a complete frame pointing at
         // offset 2. No top-level item starts there, so it is data.
         (
             "frame inside a byte string",
             [&[0x58, 0x1f][..], &in_bstr[..]].concat(),
-            Some(vec![Clj::Bytes(in_bstr.clone())]),
+            Want::Items(vec![Clj::Bytes(in_bstr.clone())]),
         ),
         // The pointer nested in an array as the last payload member. The byte
         // test passes and the frame starts at a top-level boundary.
         (
             "pointer nested in the payload",
-            [&[0x00][..], &frame_body(&[0x86, 0, 0, 0, 0, 0, 0x81], 1)[..]].concat(),
-            Some(vec![Clj::Int(0)]),
+            [&[0x00][..], &frame(&[0, 0, 0, 0, 0, 0x81], 1)[..]].concat(),
+            Want::Items(vec![Clj::Int(0)]),
         ),
         // Malformed candidates are errors, as in boring's structural skip.
-        (
-            "indefinite string with a wrong chunk",
-            frame_body(&[0x86, 0x5f, 0x00, 0xff, 0, 0, 0, 0], 0),
-            None,
-        ),
-        (
-            "indefinite map ending after a key",
-            frame_body(&[0x86, 0xbf, 0x00, 0xff, 0, 0, 0, 0], 0),
-            None,
-        ),
+        ("indefinite string with a wrong chunk", frame(&[0x5f, 0x00, 0xff, 0, 0, 0, 0], 0), Want::Error),
+        ("indefinite map ending after a key", frame(&[0xbf, 0x00, 0xff, 0, 0, 0, 0], 0), Want::Error),
         // 1024 open containers: the frame's pair and payload are two, so 1022
         // more are accepted (frame consumed, no items) and 1023 refused.
-        ("nesting at the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0; 5][..]].concat(), 0), Some(vec![])),
-        ("nesting past the skip bound", frame_body(&[&[0x86][..], &[0x81; 1023][..], &[0; 5][..]].concat(), 0), None),
+        ("nesting at the skip bound", frame(&nested(0x81, 1022, 0x00), 0), Want::Items(vec![])),
+        ("nesting past the skip bound", frame(&nested(0x81, 1023, 0x00), 0), Want::Error),
         // An empty definite array opens no level, an empty definite map does.
-        ("empty array at the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0x80, 0, 0, 0, 0][..]].concat(), 0), Some(vec![])),
-        ("empty map past the skip bound", frame_body(&[&[0x86][..], &[0x81; 1022][..], &[0xa0, 0, 0, 0, 0][..]].concat(), 0), None),
+        ("empty array at the skip bound", frame(&nested(0x81, 1022, 0x80), 0), Want::Items(vec![])),
+        ("empty map past the skip bound", frame(&nested(0x81, 1022, 0xa0), 0), Want::Error),
         // Consecutive tags: 1024 accepted, 1025 refused.
-        ("tag chain at the skip bound", frame_body(&[&[0x86][..], &[0xc6; 1024][..], &[0; 5][..]].concat(), 0), Some(vec![])),
-        ("tag chain past the skip bound", frame_body(&[&[0x86][..], &[0xc6; 1025][..], &[0; 5][..]].concat(), 0), None),
-        // The byte test fails; the decoded last item is still the frame.
-        ("indefinite-length frame payload", indefinite, Some(seq_want.to_vec())),
+        ("tag chain at the skip bound", frame(&nested(0xc6, 1024, 0x00), 0), Want::Items(vec![])),
+        ("tag chain past the skip bound", frame(&nested(0xc6, 1025, 0x00), 0), Want::Error),
+        // Frames boring's WRITER never emits are returned as items; boring's
+        // decode-seq may drop them through its decoded test.
+        (
+            "indefinite-length frame payload",
+            indefinite,
+            Want::Check(Box::new(move |got: &[Clj]| {
+                if got.len() == 4
+                    && is_frame_record(&got[3])
+                    && first3.iter().zip(got).all(|(a, b)| clj_eq(a, b))
+                {
+                    None
+                } else {
+                    Some(format!("expected 3 items and the frame, got {} items", got.len()))
+                }
+            })),
+        ),
+        ("frame under tag 55799", [&[0xd9, 0xd9, 0xf7][..], &frame(&zeros, 0)[..]].concat(), one_frame_item()),
+        ("frame under tag 256", [&[0xd9, 0x01, 0x00][..], &frame(&zeros, 0)[..]].concat(), one_frame_item()),
     ]
 }
 
@@ -605,7 +633,7 @@ fn map(entries: Vec<(Clj, Clj)>) -> Clj {
 }
 
 /// The `write-seq!` fixture: a header and two items, sealed with an index.
-fn check_seq_fixture(bytes: &[u8], failures: &mut Vec<String>) {
+fn check_seq_fixture(bytes: &[u8], failures: &mut Vec<String>, edge_cases: &mut usize) {
     // The fixture must carry a frame, or what follows proves nothing about it.
     match frame_start(bytes) {
         Ok(Some(_)) => {}
@@ -685,10 +713,10 @@ fn check_seq_fixture(bytes: &[u8], failures: &mut Vec<String>) {
         }
     }
 
-    // Two sealed batches back to back. The final pointer is relative to the
-    // start of the LAST batch, so it does not name the final frame's offset:
-    // no frame is stripped and both come back as items, as boring's own
-    // decode-seq reports them.
+    // Two copies of the sealed fixture back to back. The final pointer is
+    // relative to the start of the LAST copy, so it names the FIRST frame,
+    // which does not end at EOF: no frame is stripped and both come back as
+    // items, as boring's own decode-seq reports them.
     let twice = [bytes, bytes].concat();
     match read_seq(&twice) {
         Ok(t) if t.len() == 2 * want.len() + 2 => {}
@@ -700,16 +728,23 @@ fn check_seq_fixture(bytes: &[u8], failures: &mut Vec<String>) {
         Err(e) => failures.push(format!("concatenated batches: {e}")),
     }
 
-    for (name, data, want) in footer_edge_cases(bytes, &want) {
+    let cases = footer_edge_cases(bytes, &want);
+    *edge_cases = cases.len();
+    for (name, data, want) in cases {
         match (read_seq(&data), want) {
-            (Err(_), None) => {}
-            (Ok(got), Some(w)) => {
+            (Err(_), Want::Error) => {}
+            (Ok(got), Want::Items(w)) => {
                 if got.len() != w.len() || !w.iter().zip(&got).all(|(a, b)| clj_eq(a, b)) {
                     failures.push(format!("{name}: expected {w:?}, got {got:?}"));
                 }
             }
-            (Ok(got), None) => failures.push(format!("{name}: expected an error, got {got:?}")),
-            (Err(e), Some(w)) => failures.push(format!("{name}: expected {w:?}, got error {e}")),
+            (Ok(got), Want::Check(f)) => {
+                if let Some(m) = f(&got) {
+                    failures.push(format!("{name}: {m}"));
+                }
+            }
+            (Ok(got), Want::Error) => failures.push(format!("{name}: expected an error, got {got:?}")),
+            (Err(e), _) => failures.push(format!("{name}: unexpected error {e}")),
         }
     }
 }
@@ -766,7 +801,8 @@ fn main() -> ExitCode {
     }
     let top = items.first().map(as_map).unwrap_or_default();
 
-    check_seq_fixture(&seq_bytes, &mut failures);
+    let mut edge_cases = 0usize;
+    check_seq_fixture(&seq_bytes, &mut failures, &mut edge_cases);
     // A macro rather than a closure: a closure capturing `failures` mutably
     // would hold that borrow for the rest of the function, and the set check
     // below needs to push too.
@@ -919,7 +955,7 @@ fn main() -> ExitCode {
     if failures.is_empty() {
         println!(
             "ok — 22 values read from boring's CBOR by Rust/ciborium, \
-             a 3-item write-seq! sequence and 11 footer edge cases"
+             a 3-item write-seq! sequence and {edge_cases} footer edge cases"
         );
         ExitCode::SUCCESS
     } else {

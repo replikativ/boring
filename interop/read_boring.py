@@ -201,12 +201,9 @@ def load(fp):
 # metadata, never data: a reader that returns it as an item reads a file of N
 # records as N+1.
 #
-# The rules below are boring's own `decode-seq` (`boring.core/decode-seq`,
-# `boring.frame/footer-start` and `index-frame?`), so this returns the items
-# boring returns.
-#
-# THE CANDIDATE, found from the end without decoding anything, so a forged
-# frame cannot make this allocate:
+# THE FOOTER THIS READER DROPS IS EXACTLY THE ONE BORING'S WRITER EMITS: the
+# frame `seal-index!` appends, recognised on bytes the way boring's
+# `decode-seq` recognises it first (`boring.frame/footer-start`):
 #
 #   1. the final 9 bytes are 0x48 and an 8-byte big-endian pointer p;
 #   2. p lies inside the file, before those 9 bytes;
@@ -216,26 +213,33 @@ def load(fp):
 #      walking heads with boring's structural checks and bounds. A malformed
 #      or too deeply nested item there RAISES, as it does in boring.
 #
+# Nothing is decoded to decide this, so a forged frame cannot make this
+# allocate.
+#
 # THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are read
 # from the start; when one would START at p, the rest of the file is the frame
 # and reading stops. An item that spans p is ordinary data and is read whole:
 # a 31-byte byte string can hold a perfect frame, pointer and all.
 #
-# THE FALLBACK. A frame whose payload array is written indefinite-length
-# (`9f ... ff`) fails the byte test, since the file then ends in 0xff. So the
-# LAST item is also dropped if it decodes to a `boring/index` record whose
-# payload is a list of 6 to 15 elements ending in an 8-byte pointer to the
-# offset that item starts at. boring's writers never produce this; boring's
-# readers accept it, and so does this one.
+# A FRAME ENCODED ANY OTHER WAY IS RETURNED AS AN ITEM. boring's `decode-seq`
+# has a second, decoded test (`boring.frame/index-frame?`) that can also drop a
+# last item spelled differently -- a payload array of indefinite length, the
+# frame wrapped in tag 256 -- but matching it means reproducing boring's
+# semantic decode (which tags it keeps, which it unwraps, metadata, reference
+# errors). boring's writer never emits those spellings, so this reader does
+# not try: such an item comes back as a `Record("boring/index", ...)`.
 #
-# Concatenated sealed files keep every frame. The final pointer is relative to
-# the start of the LAST file, so in the joined file it does not name the final
-# frame's offset: neither test passes, and each frame comes back as a
-# `Record("boring/index", ...)` item, as boring's `decode-seq` returns it.
+# Concatenated sealed files: the final pointer is relative to the start of the
+# LAST file, so in the joined file it does not name the final frame's offset.
+# For two copies of the same sealed file -- the case tested -- it names the
+# first frame, which does not end at EOF, so nothing is dropped and both frames
+# come back as items, as in boring. In general that holds when the bytes the
+# pointer lands on either fail the prefix test or walk cleanly; if they pass
+# the prefix test and the walk finds them malformed, this raises, as boring
+# does.
 
 _FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
 _FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
-
 
 # boring's structural-skip bound (`Reader.skipLimit`, at the default
 # `maxDepth`): at most this many open containers, and at most this many
@@ -342,18 +346,6 @@ def _frame_start(buf):
     return p if _item_end(buf, p) == n else None
 
 
-def _is_index_frame(v, start):
-    """The fallback: `v`, decoded from the last item at `start`, is a frame."""
-    if not (isinstance(v, Record) and v.type_name == "boring/index"):
-        return False
-    payload = v.fields
-    if not (isinstance(payload, list) and 6 <= len(payload) <= 15):
-        return False
-    ptr = payload[-1]
-    return (isinstance(ptr, bytes) and len(ptr) == 8
-            and int.from_bytes(ptr, "big") == start)
-
-
 def iter_loads(data):
     """Yield each value of a CBOR sequence written by boring (RFC 8742), with a
     trailing index frame, if any, consumed rather than yielded. Each item is
@@ -366,10 +358,7 @@ def iter_loads(data):
         if pos == frame_at:
             return
         nxt = _item_end(buf, pos)
-        v = loads(buf[pos:nxt])
-        if nxt == n and _is_index_frame(v, pos):
-            return
-        yield v
+        yield loads(buf[pos:nxt])
         pos = nxt
 
 

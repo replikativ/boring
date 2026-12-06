@@ -44,9 +44,10 @@ here.
 - **The Python and Rust reference readers read CBOR sequences.** Python has
   `loads_seq`, `load_seq`, `iter_loads` and `iter_load`; the Rust reader reads
   every file as a sequence. Both consume the index frame `write-seq!` seals by
-  default, by the same rules as boring's own `decode-seq`, instead of
-  returning it as an extra item: a byte-level check from the end of the file
-  that only counts at an item boundary, and a check of the decoded last item.
+  default, instead of returning it as an extra item. They drop exactly the
+  frame boring's writer emits, found by the byte-level check boring's
+  `decode-seq` makes first, and only at an item boundary. A frame spelled
+  another way, which boring's writer never emits, is returned as an item.
   A new fixture, `interop/seq_fixture.cbor`, is written by `write-seq!` and
   checked by both. See [doc/INTEROP.md](doc/INTEROP.md).
 - **Jolt covers what the JVM does.**
