@@ -248,9 +248,9 @@ By default `write-seq!` also seals an [offset index](INDEX.md) after the
 items: one more top-level item, `27(["boring/index", [..., data-end]])`. It is
 metadata, so a reader that returns it reads N records as N+1.
 
-The sequence readers drop exactly the footer boring's writer emits. They
-recognise it on bytes, as the first check in boring's `decode-seq` does. A
-candidate offset `p` is found from the end of the file:
+The sequence readers consume any final top-level item that passes the byte
+check for the footer boring's writer emits, the check boring's `decode-seq`
+makes first. A candidate offset `p` is found from the end of the file:
 
 1. The final 9 bytes are `0x48` and an 8-byte big-endian offset `p`.
 2. `p` lies before those 9 bytes.
@@ -258,8 +258,9 @@ candidate offset `p` is found from the end of the file:
    payload array head of 6 to 15 elements (`0x86`–`0x8f`).
 4. Walking CBOR heads from `p` ends exactly at the end of the file. The walk
    applies boring's structural checks and its bounds: at most 1024 nested
-   containers (an empty definite array does not count, an empty map does)
-   and at most 1024 consecutive tags. A malformed or too deeply nested item
+   containers (an empty definite array does not count, an empty map does,
+   and an indefinite-length string's chunks are scanned without counting) and
+   at most 1024 consecutive tags. A malformed or too deeply nested item
    at `p` is an error, as it is in boring.
 
 Then the items are read from the start. When an item would start at `p`, the
@@ -267,14 +268,19 @@ rest of the file is the frame: reading stops, and the frame is never decoded.
 A candidate only counts at such a boundary. An item that spans `p` is data and
 is read whole; a 31-byte byte string can contain a complete frame.
 
-**A frame encoded any other way is returned as an item.** boring's
-`decode-seq` has a second, decoded test that can also drop a last item spelled
-differently, for example a frame whose payload array has indefinite length,
-or a frame inside a tag-256 stringref namespace. Matching that test would mean
-reproducing boring's semantic decode: which tags it keeps (55799) and which it
-unwraps (256), metadata wrappers, and reference errors. boring's writer never
-emits those spellings, so the reference readers do not try: they return such
-a frame as a `boring/index` record, where boring's `decode-seq` may drop it.
+Nothing is decoded to decide this: the footer's payload is never
+materialised, and the walk's own storage is bounded by those limits.
+
+**Every other item goes through the reader's usual decoding**, with its tag
+handling and its errors. That includes a frame spelled in a way the byte check
+does not accept. boring's `decode-seq` has a second, decoded test that can also
+drop a last item spelled differently, for example a frame whose payload array
+has indefinite length, or a frame inside a tag-256 stringref namespace.
+Matching that test would mean reproducing boring's semantic decode: which tags
+it keeps (55799) and which it unwraps (256), metadata wrappers, and reference
+errors. boring's writer never emits those spellings, so the reference readers
+do not try. Such a frame is decoded like any other item, typically to a
+`boring/index` record, where boring's `decode-seq` may drop it.
 
 Concatenated sealed files: the final pointer is relative to the start of the
 last file, so in the joined file it does not give the final frame's offset.
