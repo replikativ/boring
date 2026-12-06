@@ -9,8 +9,9 @@ Nothing here is required to *parse* boring's output -- CBOR is self-describing,
 so plain `cbor2.loads` never fails on it. These helpers only turn the tagged
 values into idiomatic Python.
 
-    from read_boring import loads
-    value = loads(open("data.cbor", "rb").read())
+    from read_boring import loads, load_seq
+    value = loads(open("data.cbor", "rb").read())     # one value
+    items = load_seq(open("events.cbor", "rb"))       # a write-seq! file
 
 Run the tests with:
 
@@ -181,9 +182,147 @@ def _tag_hook(*args):
 
 
 def loads(data):
-    """Decode boring's CBOR into idiomatic Python."""
+    """Decode ONE value of boring's CBOR into idiomatic Python. For a file
+    written by `write-seq!` -- several items, usually followed by an index
+    frame -- use `loads_seq` instead: this returns the first item only."""
     return cbor2.loads(data, tag_hook=_tag_hook)
 
 
 def load(fp):
     return loads(fp.read())
+
+
+# --- sequences (RFC 8742) ---------------------------------------------------
+#
+# `write-seq!` writes a CBOR sequence: items back to back, no enclosing array.
+# By default it then SEALS an offset index after them -- one more top-level
+# item, tag 27 `["boring/index", [..., data-end]]`, whose last element is an
+# 8-byte byte string holding the offset the frame starts at. That frame is
+# metadata, never data: a reader that returns it as an item reads a file of N
+# records as N+1.
+#
+# It is recognised the way boring recognises it (`boring.frame/footer-start`),
+# from the END and without decoding anything, so a forged frame cannot make
+# this allocate:
+#
+#   1. the final 9 bytes are 0x48 and an 8-byte big-endian pointer p;
+#   2. p lies inside the file, before those 9 bytes;
+#   3. the bytes at p are the frame's fixed prefix -- tag 27, a 2-array, the
+#      text "boring/index" -- and a payload array head of 6 to 15 elements;
+#   4. the item starting at p ends exactly at the end of the file.
+#
+# The fourth is the one that matters for concatenated files. Two sealed
+# batches written back to back carry two frames, and the final pointer is
+# relative to the SECOND batch, so it names the first frame -- which does not
+# end at EOF. Neither is stripped: both come back as `Record("boring/index",
+# ...)` items, exactly as boring's own `decode-seq` returns them. Stripping a
+# frame that does not end the file could hide the data after it.
+
+_FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
+_FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
+
+
+def _item_end(buf, pos):
+    """Where the CBOR item starting at `pos` ends, walking heads only.
+
+    Iterative rather than recursive, so a deeply nested item cannot exhaust
+    Python's stack. Content is not validated here -- cbor2 does that when the
+    item is decoded -- only the structure needed to find the boundary."""
+    n = len(buf)
+    # Items still owed at each open level; -1 is an indefinite container (or
+    # indefinite string), closed by a break byte.
+    stack = [1]
+    while stack:
+        if stack[-1] == 0:
+            stack.pop()
+            continue
+        if pos >= n:
+            raise ValueError("truncated CBOR item")
+        ib = buf[pos]
+        pos += 1
+        if ib == 0xff:
+            if stack[-1] != -1:
+                raise ValueError("break byte outside an indefinite container")
+            stack.pop()
+            continue
+        if stack[-1] > 0:
+            stack[-1] -= 1
+        major, ai = ib >> 5, ib & 0x1f
+        if ai < 24:
+            arg = ai
+        elif ai <= 27:
+            width = 1 << (ai - 24)
+            if pos + width > n:
+                raise ValueError("truncated CBOR head")
+            arg = int.from_bytes(buf[pos:pos + width], "big")
+            pos += width
+        elif ai == 31 and major in (2, 3, 4, 5):
+            arg = None
+        else:
+            raise ValueError(f"malformed CBOR head 0x{ib:02x}")
+        if major in (2, 3):
+            if arg is None:
+                stack.append(-1)
+            else:
+                pos += arg
+                if pos > n:
+                    raise ValueError("truncated CBOR string")
+        elif major == 4:
+            stack.append(-1 if arg is None else arg)
+        elif major == 5:
+            stack.append(-1 if arg is None else 2 * arg)
+        elif major == 6:
+            stack.append(1)
+        # majors 0, 1 and 7 carry nothing past their head
+    return pos
+
+
+def _frame_start(buf):
+    """Where boring's index frame starts in `buf`, or None. See above."""
+    n = len(buf)
+    if n < 9 or buf[n - 9] != 0x48:
+        return None
+    p = int.from_bytes(buf[n - 8:], "big")
+    k = len(_FRAME_PREFIX)
+    if not (0 <= p < n - 9 and p + k < n):
+        return None
+    if buf[p:p + k] != _FRAME_PREFIX or buf[p + k] not in _FRAME_PAYLOAD_HEADS:
+        return None
+    try:
+        return p if _item_end(buf, p) == n else None
+    except ValueError:
+        return None
+
+
+def iter_loads(data):
+    """Yield each value of a CBOR sequence written by boring (RFC 8742), with a
+    trailing index frame, if any, consumed rather than yielded. Each item is
+    decoded on its own, so its stringref namespace is its own."""
+    buf = bytes(data)
+    end = _frame_start(buf)
+    if end is None:
+        end = len(buf)
+    pos = 0
+    while pos < end:
+        nxt = _item_end(buf, pos)
+        if nxt > end:
+            raise ValueError("a CBOR item runs into the index frame")
+        yield loads(buf[pos:nxt])
+        pos = nxt
+
+
+def loads_seq(data):
+    """Every value of a CBOR sequence, as a list. See `iter_loads`."""
+    return list(iter_loads(data))
+
+
+def iter_load(fp):
+    """`iter_loads` over a binary file. The whole file is read first: boring's
+    index frame is found from the END, so a sequence cannot be told apart from
+    its trailing frame until the last byte has been seen."""
+    return iter_loads(fp.read())
+
+
+def load_seq(fp):
+    """Every value of a CBOR sequence in a binary file, as a list."""
+    return list(iter_load(fp))

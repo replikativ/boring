@@ -196,7 +196,7 @@ stage_interop () {
     # boring writes.
     run interop-read-fixture bin/regen-interop
     run interop-read-fixture-committed \
-        git diff --exit-code -- interop/fixture.cbor
+        git diff --exit-code -- interop/fixture.cbor interop/seq_fixture.cbor
     run interop-python python3 interop/test_read_boring.py
     # A stronger claim than "cbor2 can read us": that boring and cbor2 emit
     # the IDENTICAL octet sequence for a canonical encoding. A reader can be
@@ -239,7 +239,7 @@ stage_interop () {
 stage_interop_rust () {
   if command -v cargo >/dev/null 2>&1; then
     run interop-rust cargo run --quiet --manifest-path interop/rust/Cargo.toml \
-        --bin read-boring -- interop/fixture.cbor
+        --bin read-boring -- interop/fixture.cbor interop/seq_fixture.cbor
     # A THIRD independent encoder over the canonical corpus. Two encoders
     # agreeing cannot see a mistake they share, and boring and cbor2 do share
     # one: both flatten every NaN to f97e00, which the Python gate is

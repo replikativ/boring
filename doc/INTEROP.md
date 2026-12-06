@@ -194,13 +194,16 @@ registration is tracked in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Python
 
-`interop/read_boring.py` is a complete reader in about 60 lines of logic. It is
+`interop/read_boring.py` is a complete reader in about 150 lines of logic. It is
 the file CI runs.
 
 ```python
-from read_boring import loads
+from read_boring import loads, load_seq, iter_load
 
-value = loads(open("data.cbor", "rb").read())
+value = loads(open("data.cbor", "rb").read())     # one value, from encode
+items = load_seq(open("events.cbor", "rb"))       # every item, from write-seq!
+for item in iter_load(open("events.cbor", "rb")):
+    ...
 ```
 
 `cbor2` already handles tags 0–4, 25/256, 30, 37 and 258 natively. What
@@ -231,6 +234,30 @@ they never compare or hash equal to a plain `str`: `Keyword(":x") == ":x"` is
 `False`, and `{Keyword(":x"): 1, ":x": 2}` holds two entries, as the Clojure
 map it came from did. Look a keyword key up with `Keyword(":x")`, not `":x"`.
 
+### Sequences
+
+`write-seq!` writes a CBOR sequence ([RFC 8742][rfc8742]): items back to back,
+with no enclosing array. `loads` reads only the first. `loads_seq`, `load_seq`,
+`iter_loads` and `iter_load` read all of them.
+
+By default `write-seq!` also seals an [offset index](INDEX.md) after the
+items: one more top-level item, `27(["boring/index", [..., data-end]])`. It is
+metadata, so a reader that returns it reads N records as N+1. The sequence
+readers consume it the way boring does, from the end of the file and without
+decoding it:
+
+1. The final 9 bytes are `0x48` and an 8-byte big-endian offset `p`.
+2. `p` lies before those 9 bytes.
+3. The bytes at `p` are the frame prefix `d8 1b 82 6c "boring/index"` and a
+   payload array head of 6 to 15 elements (`0x86`–`0x8f`).
+4. The item at `p` ends exactly at the end of the file.
+
+The fourth check matters when sealed files are concatenated. The final
+pointer is relative to the last file, so it names an earlier frame, which does
+not end at the end of the file. Then no frame is consumed: every frame is
+returned as an item, as boring's own `decode-seq` returns them. Because the
+frame is found from the end, `iter_load` reads the whole file before yielding.
+
 Run it yourself:
 
 ```
@@ -238,21 +265,35 @@ pip install cbor2
 python3 interop/test_read_boring.py
 ```
 
-The test asserts 24 values against literal expectations, including that a
+The test asserts 27 values against literal expectations, including that a
 decimal keeps its scale — `Decimal("1.50") == Decimal("1.5")` is `True` in
 Python, so equality alone would not catch that loss, and the test checks
 `as_tuple().exponent` instead.
 
+It also reads `interop/seq_fixture.cbor`, a sequence written by `write-seq!`
+at its defaults: a header map and two items, then the index frame. It checks
+the item count, so a reader that stops after one item or returns the frame
+fails. It checks every value and type, including a map that has the keyword
+`:x` and the string `":x"` as separate keys.
+
 ## Rust
 
-`interop/rust/` is a complete reader in ~350 lines of `ciborium::value::Value`
+`interop/rust/` is a complete reader in ~500 lines of `ciborium::value::Value`
 walking — no boring-specific crate, because there isn't one and none is needed.
-It reads the same committed fixture the Python reader does and checks the same
+It reads the same committed fixtures the Python reader does and checks the same
 values, so the two languages agree or CI says so:
 
 ```
-cargo run --manifest-path interop/rust/Cargo.toml -- interop/fixture.cbor
+cargo run --manifest-path interop/rust/Cargo.toml --bin read-boring -- \
+    interop/fixture.cbor interop/seq_fixture.cbor
 ```
+
+It reads every file as a sequence. `ciborium::from_reader` reads one item from
+a `&mut &[u8]` and leaves the slice after it, so a loop yields every item and
+its offset. If the last item passes the checks listed under
+[Sequences](#sequences), it is the index frame and is dropped. `Clj::Keyword`
+and `Clj::Str` are separate variants, so the keyword `:x` and the string `":x"`
+stay separate map keys.
 
 Two things it has to do that a naive reader will not, and both are worth
 knowing before you write your own:
@@ -297,6 +338,7 @@ construct, and any conformant decoder produces the right structure without a
 single hook — at the cost of a larger document.
 
 [rfc8949]: https://www.rfc-editor.org/rfc/rfc8949
+[rfc8742]: https://www.rfc-editor.org/rfc/rfc8742
 [rfc8746]: https://www.rfc-editor.org/rfc/rfc8746
 [stringref]: https://cbor.schmorp.de/stringref
 [ciborium]: https://docs.rs/ciborium

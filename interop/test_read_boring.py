@@ -19,9 +19,130 @@ from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from read_boring import Keyword, Record, Symbol, load  # noqa: E402
+from read_boring import (Keyword, Record, Symbol, iter_load, load,  # noqa: E402
+                         load_seq, loads_seq)
 
-FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.cbor")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURE = os.path.join(HERE, "fixture.cbor")
+# A CBOR sequence from `write-seq!` at its defaults: three items, then the
+# sealed index frame. Written by dev/gen_interop_fixture.clj.
+SEQ_FIXTURE = os.path.join(HERE, "seq_fixture.cbor")
+
+K = Keyword
+
+SEQ_EXPECTED = [
+    # the header
+    {K(":format"): "boring/seq-fixture", K(":version"): 1, K(":count"): 2},
+    # The keyword :x and the STRING ":x" are two keys of one map. They are
+    # spelled the same on the wire apart from tag 39, so a reader whose Keyword
+    # equals its text merges them into one entry.
+    {K(":id"): 1,
+     K(":name"): "alpha",
+     K(":x"): "keyword key",
+     ":x": "string key",
+     K(":tags"): [K(":a"), K(":b")],          # a seq, 27(["clojure/seq", ...])
+     K(":nested"): {K(":inner"): {K(":depth"): 2, K(":ok"): True}}},
+    {K(":id"): 2,
+     K(":name"): "beta",
+     K(":x"): K(":kw-value"),
+     K(":tags"): [Symbol("my.ns/sym"), "str", None],
+     K(":nested"): {K(":inner"): {K(":depth"): 3, K(":path"): [K(":a"), "a"]}},
+     K(":samples"): list(range(150))},
+]
+
+
+def deep_mismatch(path, want, got):
+    """The first place `got` differs from `want`, comparing TYPES as well as
+    values: `==` alone would accept a plain str where a Keyword belongs, which
+    is the confusion this test exists to catch."""
+    if type(want) is not type(got):
+        return (f"{path}: expected {type(want).__name__} {want!r}, "
+                f"got {type(got).__name__} {got!r}")
+    if isinstance(want, dict):
+        if len(want) != len(got) or set(want) != set(got):
+            return f"{path}: keys differ: expected {list(want)!r}, got {list(got)!r}"
+        for k in want:
+            m = deep_mismatch(f"{path}[{k!r}]", want[k], got[k])
+            if m:
+                return m
+        return None
+    if isinstance(want, list):
+        if len(want) != len(got):
+            return f"{path}: expected {len(want)} elements, got {len(got)}"
+        for i, (w, g) in enumerate(zip(want, got)):
+            m = deep_mismatch(f"{path}[{i}]", w, g)
+            if m:
+                return m
+        return None
+    return None if want == got else f"{path}: expected {want!r}, got {got!r}"
+
+
+def check_identifiers(failures):
+    """Keyword and Symbol never equal, or hash like, the plain string."""
+    kw, sym = Keyword(":x"), Symbol("x")
+    if kw == ":x" or ":x" == kw or not (kw != ":x"):
+        failures.append("Keyword(':x') compares equal to the string ':x'")
+    if sym == "x" or "x" == sym:
+        failures.append("Symbol('x') compares equal to the string 'x'")
+    if len({kw: 1, ":x": 2}) != 2:
+        failures.append("{Keyword(':x'): 1, ':x': 2} does not hold two entries")
+    if len({sym: 1, "x": 2}) != 2:
+        failures.append("{Symbol('x'): 1, 'x': 2} does not hold two entries")
+    if Keyword(":x") != Keyword(":x") or hash(Keyword(":x")) != hash(Keyword(":x")):
+        failures.append("equal Keywords do not compare or hash equal")
+    if Keyword(":x") == Symbol(":x"):
+        failures.append("a Keyword equals a Symbol with the same text")
+    if not kw.startswith(":") or str(kw) != ":x":
+        failures.append("Keyword lost its str behaviour")
+
+
+def check_sequence(failures):
+    """The write-seq! fixture: every item, the index frame consumed."""
+    with open(SEQ_FIXTURE, "rb") as fp:
+        raw = fp.read()
+    with open(SEQ_FIXTURE, "rb") as fp:
+        items = load_seq(fp)
+    with open(SEQ_FIXTURE, "rb") as fp:
+        streamed = list(iter_load(fp))
+
+    # The fixture must actually carry a frame, or the next check proves nothing.
+    tail_ptr = int.from_bytes(raw[-8:], "big")
+    if raw[-9] != 0x48 or raw[tail_ptr:tail_ptr + 16] != (
+            bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"):
+        failures.append("seq fixture carries no sealed index frame")
+
+    if len(items) != len(SEQ_EXPECTED):
+        failures.append(
+            f"seq: expected {len(SEQ_EXPECTED)} items, got {len(items)}"
+            + (" -- the index frame was returned as data"
+               if len(items) == len(SEQ_EXPECTED) + 1 else ""))
+    for i, (want, got) in enumerate(zip(SEQ_EXPECTED, items)):
+        m = deep_mismatch(f"seq[{i}]", want, got)
+        if m:
+            failures.append(m)
+    # Counted against a literal, not against SEQ_EXPECTED: under a Keyword that
+    # equals its text, the expected dict above would collapse the same way.
+    if len(items) > 1 and len(items[1]) != 6:
+        failures.append(f"seq[1]: expected 6 entries (the keyword :x and the string"
+                        f" ':x' apart), got {len(items[1])}")
+    if any(isinstance(x, Record) and x.type_name == "boring/index" for x in items):
+        failures.append("seq: an index frame was returned as an item")
+    if streamed != items:
+        failures.append("iter_load and load_seq disagree")
+
+    # The same items with the frame cut off: an unsealed sequence, which
+    # `write-seq!` writes under `:index 0`.
+    if loads_seq(raw[:tail_ptr]) != items:
+        failures.append("the unsealed prefix reads differently from the sealed file")
+
+    # Two sealed batches back to back. The second frame's pointer is relative
+    # to ITS batch, so it names the FIRST frame, which does not end at EOF:
+    # neither frame is stripped, and both come back as items -- exactly as
+    # boring's decode-seq reports it. Stripping the first would hide data.
+    twice = loads_seq(raw + raw)
+    if len(twice) != 2 * len(SEQ_EXPECTED) + 2:
+        failures.append(f"concatenated batches: expected {2 * len(SEQ_EXPECTED) + 2}"
+                        f" items, got {len(twice)}")
 
 EXPECTED = {
     # --- things every CBOR library already gives you --------------------
@@ -86,25 +207,6 @@ EXPECTED = {
 }
 
 
-def check_identifiers(failures):
-    """Keyword and Symbol never equal, or hash like, the plain string."""
-    kw, sym = Keyword(":x"), Symbol("x")
-    if kw == ":x" or ":x" == kw or not (kw != ":x"):
-        failures.append("Keyword(':x') compares equal to the string ':x'")
-    if sym == "x" or "x" == sym:
-        failures.append("Symbol('x') compares equal to the string 'x'")
-    if len({kw: 1, ":x": 2}) != 2:
-        failures.append("{Keyword(':x'): 1, ':x': 2} does not hold two entries")
-    if len({sym: 1, "x": 2}) != 2:
-        failures.append("{Symbol('x'): 1, 'x': 2} does not hold two entries")
-    if Keyword(":x") != Keyword(":x") or hash(Keyword(":x")) != hash(Keyword(":x")):
-        failures.append("equal Keywords do not compare or hash equal")
-    if Keyword(":x") == Symbol(":x"):
-        failures.append("a Keyword equals a Symbol with the same text")
-    if not kw.startswith(":") or str(kw) != ":x":
-        failures.append("Keyword lost its str behaviour")
-
-
 def main():
     with open(FIXTURE, "rb") as fp:
         actual = load(fp)
@@ -144,7 +246,14 @@ def main():
     if actual.get("keyword") in ("user/name", ":user/name"):
         failures.append("Keyword compares equal to a plain string")
 
+    # The committed single-value fixture is also a one-item sequence.
+    with open(FIXTURE, "rb") as fp:
+        as_seq = load_seq(fp)
+    if as_seq != [actual]:
+        failures.append(f"fixture.cbor as a sequence: expected 1 item, got {len(as_seq)}")
+
     check_identifiers(failures)
+    check_sequence(failures)
 
     if failures:
         print(f"FAIL — {len(failures)} problem(s):")
@@ -152,7 +261,8 @@ def main():
             print(f"  - {f}")
         return 1
 
-    print(f"ok — {len(EXPECTED)} values read from boring's CBOR by Python")
+    print(f"ok — {len(EXPECTED)} values read from boring's CBOR by Python, "
+          f"and a {len(SEQ_EXPECTED)}-item write-seq! sequence")
     return 0
 
 
