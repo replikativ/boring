@@ -57,3 +57,18 @@
         (reset! calls 0)
         (is (java.util.Arrays/equals ^bytes expected ^bytes (plain/encode-indexed v)))
         (is (= 1 @calls))))))
+
+(deftest colon-symbols-are-refused-like-the-jvm
+  ;; Same `:type`, ex-data and message as `Writer.colonSymbol`, so a caller's
+  ;; handling works the same on Jolt.
+  (doseq [s [(symbol ":score") (symbol ":a" "b")]
+          v [s {s 1} {:k [1 s]}]]
+    (let [jvm (try (boring/encode v {:stringref false}) nil
+                   (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))
+          ported (try (plain/encode v) nil
+                      (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))]
+      (is (= {:type :boring/unsupported-type :class "clojure.lang.Symbol"} (second jvm))
+          (pr-str v))
+      (is (= jvm ported) (pr-str v))))
+  (doseq [v ['foo 'my.ns/sym (symbol "a" ":b") (keyword ":x") (keyword "a 1 :b")]]
+    (is (= (seq (boring/encode v {:stringref false})) (seq (plain/encode v))) (pr-str v))))

@@ -884,7 +884,21 @@
     (string? x) (write-string! w x)
     (keyword? x) (write-ident! w (ident-string w x))
     (boolean? x) (write-bool! w x)
-    (symbol? x) (write-ident! w (ident-string w x))
+    (symbol? x)
+    ;; A symbol printing with a leading ':' -- `(symbol ":a")` or
+    ;; `(symbol ":a" "b")` -- is refused, as `Writer.colonSymbol` does on the
+    ;; JVM: tag 39 reads that ':' as "keyword", so it would come back as the
+    ;; keyword with the same spelling, and no Clojure or EDN reader takes it as
+    ;; a symbol either.
+    (let [s (ident-string w x)]
+      (when (= ":" (.charAt s 0))
+        (throw (ex-info (str "boring: cannot encode the symbol " s " -- its text starts"
+                             " with ':', which tag 39 reserves for keywords, so it would"
+                             " decode as the keyword " s ". Such a symbol is not readable"
+                             " as a symbol in Clojure or EDN either; use a keyword or a"
+                             " string.")
+                        {:type :boring/unsupported-type :value x})))
+      (write-ident! w s))
 
     (instance? js/Uint8Array x) (write-bytes! w x)
     (= "bigint" (goog/typeOf x)) (write-bigint! w x)

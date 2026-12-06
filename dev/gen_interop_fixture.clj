@@ -10,7 +10,8 @@
   file, that is a wire change and the reference readers must be checked against
   it — which is the whole point of testing them in CI rather than pasting
   snippets into a document."
-  (:require [boring.core :as boring]))
+  (:require [boring.core :as boring]
+            [boring.frame :as frame]))
 
 (defrecord Point [x y])
 
@@ -74,9 +75,48 @@
                    {:a 3 :c 4}            ; :b absent -- a gap, 0xf7
                    {:a 5}]})              ; :b and :c absent -- a short row
 
+(def seq-fixture
+  "A CBOR SEQUENCE, written by `write-seq!` at its defaults -- so with the
+  sealed offset index after the items. The readers must return exactly these
+  three items: a reader that reads one value stops after the header, and one
+  that does not consume the index frame returns a fourth item.
+
+  The second item carries the keyword `:x` AND the string \":x\" as keys of one
+  map. Tag 39 writes the keyword as the text \":x\", so a reader that lets a
+  keyword equal the string with its spelling merges the two keys.
+
+  `:samples` is long enough to earn an index node. Without one, three items
+  fall below `:index-min` and `write-seq!` writes no frame at all, which would
+  leave the footer handling untested; `-main` checks that the frame is there."
+  [{:format "boring/seq-fixture" :version 1 :count 2}
+   {:id 1
+    :name "alpha"
+    :x "keyword key"
+    ":x" "string key"
+    :tags (list :a :b)
+    :nested {:inner {:depth 2 :ok true}}}
+   {:id 2
+    :name "beta"
+    :x :kw-value
+    :tags (list 'my.ns/sym "str" nil)
+    :nested {:inner {:depth 3 :path [:a "a"]}}
+    :samples (vec (range 150))}])
+
 (defn -main [& _]
   (let [out "interop/fixture.cbor"
         bs (boring/encode fixture {:shapes true})]
     (with-open [o (java.io.FileOutputStream. out)]
       (.write o ^bytes bs))
-    (println "wrote" out (alength ^bytes bs) "bytes," (count fixture) "entries")))
+    (println "wrote" out (alength ^bytes bs) "bytes," (count fixture) "entries"))
+  (let [out "interop/seq_fixture.cbor"
+        bos (java.io.ByteArrayOutputStream.)
+        _ (boring/write-seq! (boring/writer 4096) seq-fixture bos)
+        bs (.toByteArray bos)]
+    (when (neg? (frame/footer-start bs))
+      (throw (ex-info "seq fixture has no index frame; the footer would go untested" {})))
+    (when-not (= seq-fixture (vec (boring/decode-seq bs)))
+      (throw (ex-info "seq fixture does not round-trip through boring" {})))
+    (with-open [o (java.io.FileOutputStream. out)]
+      (.write o ^bytes bs))
+    (println "wrote" out (alength ^bytes bs) "bytes," (count seq-fixture) "items, index frame at"
+             (frame/footer-start bs))))

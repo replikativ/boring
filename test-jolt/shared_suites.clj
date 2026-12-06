@@ -4,7 +4,8 @@
   (:require [clojure.test :as t]))
 
 (def suites
-  '[boring.assigned-tag-test boring.canonical-parity-test boring.conformance-test
+  '[boring.assigned-tag-test boring.canonical-parity-test boring.colon-symbol-test
+    boring.conformance-test
     boring.generative-test boring.golden-test boring.handler-failure-test
     boring.option-matrix-test boring.reserved-tag-test boring.skip-parity-test
     boring.streaming-test boring.union-shape-test])

@@ -39,7 +39,14 @@ Three rows deserve attention.
 **Tag 39 is where Clojure shows through.** A keyword is a string with a leading
 `:`; a symbol is the same tag without one. Distinguishing them matters: if you
 flatten both to plain strings, `:a` and `"a"` become the same map key and you
-have silently merged two entries.
+have silently merged two entries. Keep the keyword distinct from the string
+with its OWN spelling too: the keyword `:x` travels as tag 39 over the text
+`":x"`, and a map may hold both it and the string `":x"` as keys.
+
+Because the leading `:` is the whole distinction, boring refuses to write a
+symbol whose text starts with one, such as `(symbol ":x")`; it would read back
+as the keyword. A tag-39 string from boring that starts with `:` is always a
+keyword.
 
 **Tags 77–86 are registered, standard, and frequently unimplemented.** Python's
 `cbor2` hands back a raw `CBORTag(79, b"…")` rather than a list. This is worth
@@ -187,13 +194,16 @@ registration is tracked in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Python
 
-`interop/read_boring.py` is a complete reader in about 60 lines of logic. It is
+`interop/read_boring.py` is a complete reader in about 150 lines of logic. It is
 the file CI runs.
 
 ```python
-from read_boring import loads
+from read_boring import loads, load_seq, iter_load
 
-value = loads(open("data.cbor", "rb").read())
+value = loads(open("data.cbor", "rb").read())     # one value, from encode
+items = load_seq(open("events.cbor", "rb"))       # every item, from write-seq!
+for item in iter_load(open("events.cbor", "rb")):
+    ...
 ```
 
 `cbor2` already handles tags 0–4, 25/256, 30, 37 and 258 natively. What
@@ -219,6 +229,73 @@ def loads(data):
     return cbor2.loads(data, tag_hook=_tag_hook)
 ```
 
+`Keyword` and `Symbol` subclass `str`, so string methods work on them, but
+they never compare equal to a plain `str`: `Keyword(":x") == ":x"` is `False`,
+and `{Keyword(":x"): 1, ":x": 2}` holds two entries, as the Clojure map it came
+from did. Equality is by exact type and text. The hash is the hash of the type
+name and the text, so it is consistent with that equality; it usually differs
+from the plain string's hash, but dict and set correctness rest on the
+equality, not on the hashes being different. Look a keyword key up with
+`Keyword(":x")`, not `":x"`.
+
+### Sequences
+
+`write-seq!` writes a CBOR sequence ([RFC 8742][rfc8742]): items back to back,
+with no enclosing array. `loads` reads only the first. `loads_seq`, `load_seq`,
+`iter_loads` and `iter_load` read all of them.
+
+By default `write-seq!` also seals an [offset index](INDEX.md) after the
+items: one more top-level item, `27(["boring/index", [..., data-end]])`. It is
+metadata, so a reader that returns it reads N records as N+1.
+
+The sequence readers consume any final top-level item that passes the byte
+check for the footer boring's writer emits, the check boring's `decode-seq`
+makes first. A candidate offset `p` is found from the end of the file:
+
+1. The final 9 bytes are `0x48` and an 8-byte big-endian offset `p`.
+2. `p` lies before those 9 bytes.
+3. The bytes at `p` are the frame prefix `d8 1b 82 6c "boring/index"` and a
+   payload array head of 6 to 15 elements (`0x86`–`0x8f`).
+4. Walking CBOR heads from `p` ends exactly at the end of the file. The walk
+   applies boring's structural checks and its bounds: at most 1024 nested
+   containers (an empty definite array does not count, an empty map does,
+   and an indefinite-length string's chunks are scanned without counting) and
+   at most 1024 consecutive tags. A malformed or too deeply nested item
+   at `p` is an error, as it is in boring.
+
+Then the items are read from the start. When an item would start at `p`, the
+rest of the file is the frame: reading stops, and the frame is never decoded.
+A candidate only counts at such a boundary. An item that spans `p` is data and
+is read whole; a 31-byte byte string can contain a complete frame.
+
+Nothing is decoded to decide this: the footer's payload is never
+materialised, and the walk's own storage is bounded by those limits.
+
+**Every other item goes through the reader's usual decoding**, with its tag
+handling and its errors. That includes a frame spelled in a way the byte check
+does not accept. boring's `decode-seq` has a second, decoded test that can also
+drop a last item spelled differently, for example a frame whose payload array
+has indefinite length, or a frame inside a tag-256 stringref namespace.
+Matching that test would mean reproducing boring's semantic decode: which tags
+it keeps (55799) and which it unwraps (256), metadata wrappers, and reference
+errors. boring's writer never emits those spellings, so the reference readers
+do not try. Such a frame is decoded like any other item, typically to a
+`boring/index` record, where boring's `decode-seq` may drop it.
+
+Concatenated sealed files: the final pointer is relative to the start of the
+last file, so in the joined file it does not give the final frame's offset.
+For two copies of the same sealed file, which the tests use, it names the
+first frame, which does not end at the end of the file: nothing is dropped,
+and both frames are returned as items, as boring's `decode-seq` returns them.
+That holds in general when the bytes the pointer lands on fail the prefix
+check or walk cleanly. If they pass the prefix check and the walk finds them
+malformed, the readers raise, as boring does. Because the frame is found from
+the end, `iter_load` reads the whole file before yielding.
+
+The tests pin each of these cases with literal bytes, in Python and in Rust.
+For the byte-level cases boring's `decode-seq` gives the same answers; the
+cases where it differs are marked in `interop/test_read_boring.py`.
+
 Run it yourself:
 
 ```
@@ -226,21 +303,35 @@ pip install cbor2
 python3 interop/test_read_boring.py
 ```
 
-The test asserts 24 values against literal expectations, including that a
+The test asserts 27 values against literal expectations, including that a
 decimal keeps its scale — `Decimal("1.50") == Decimal("1.5")` is `True` in
 Python, so equality alone would not catch that loss, and the test checks
 `as_tuple().exponent` instead.
 
+It also reads `interop/seq_fixture.cbor`, a sequence written by `write-seq!`
+at its defaults: a header map and two items, then the index frame. It checks
+the item count, so a reader that stops after one item or returns the frame
+fails. It checks every value and type, including a map that has the keyword
+`:x` and the string `":x"` as separate keys.
+
 ## Rust
 
-`interop/rust/` is a complete reader in ~350 lines of `ciborium::value::Value`
+`interop/rust/` is a complete reader in ~500 lines of `ciborium::value::Value`
 walking — no boring-specific crate, because there isn't one and none is needed.
-It reads the same committed fixture the Python reader does and checks the same
+It reads the same committed fixtures the Python reader does and checks the same
 values, so the two languages agree or CI says so:
 
 ```
-cargo run --manifest-path interop/rust/Cargo.toml -- interop/fixture.cbor
+cargo run --manifest-path interop/rust/Cargo.toml --bin read-boring -- \
+    interop/fixture.cbor interop/seq_fixture.cbor
 ```
+
+It reads every file as a sequence, by the rules listed under
+[Sequences](#sequences). `ciborium::from_reader` reads one item from a
+`&mut &[u8]` and leaves the slice after it, so a loop yields every item and its
+offset; the candidate frame is checked on bytes and skipped without being
+decoded. `Clj::Keyword` and `Clj::Str` are separate variants, so the keyword
+`:x` and the string `":x"` stay separate map keys.
 
 Two things it has to do that a naive reader will not, and both are worth
 knowing before you write your own:
@@ -285,6 +376,7 @@ construct, and any conformant decoder produces the right structure without a
 single hook — at the cost of a larger document.
 
 [rfc8949]: https://www.rfc-editor.org/rfc/rfc8949
+[rfc8742]: https://www.rfc-editor.org/rfc/rfc8742
 [rfc8746]: https://www.rfc-editor.org/rfc/rfc8746
 [stringref]: https://cbor.schmorp.de/stringref
 [ciborium]: https://docs.rs/ciborium

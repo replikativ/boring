@@ -2,10 +2,16 @@
 //!
 //! A companion to `interop/read_boring.py`, and here for the same reason:
 //! an interop claim that nobody executes is a claim about intentions. This
-//! reads the same committed fixture and checks the same values, so the two
+//! reads the same committed fixtures and checks the same values, so the two
 //! languages agree or CI says so.
 //!
-//!     cargo run --manifest-path interop/rust/Cargo.toml -- interop/fixture.cbor
+//!     cargo run --manifest-path interop/rust/Cargo.toml --bin read-boring -- \
+//!         interop/fixture.cbor interop/seq_fixture.cbor
+//!
+//! Every file is read as a CBOR SEQUENCE (RFC 8742) -- all its items, with
+//! boring's trailing index frame consumed rather than returned. A file from
+//! `encode` is a one-item sequence; one from `write-seq!` has several items
+//! and, by default, the frame after them.
 //!
 //! Everything below is plain `ciborium::value::Value` walking. There is no
 //! boring-specific library involved -- that is the point.
@@ -313,6 +319,461 @@ fn resolve_stringrefs(v: &Value, ns: &mut Option<Namespace>) -> Result<Value, St
     }
 }
 
+// ------------------------------------------------------------- sequences
+//
+// `write-seq!` writes an RFC 8742 sequence and, by default, seals an offset
+// index after the items: one more top-level item,
+// `27(["boring/index", [..., data-end]])`, whose last element is an 8-byte
+// byte string holding the offset the frame starts at -- the final 9 bytes of
+// the file. It is metadata, never data; a reader that returns it reads N
+// records as N+1.
+//
+// THE FOOTER THIS READER DROPS is any final top-level item that passes the
+// byte check for the frame `seal-index!` appends -- the check boring's
+// `decode-seq` makes first (`boring.frame/footer-start`):
+//
+// - THE CANDIDATE is found from the end, on bytes alone: trailer `0x48` and a
+//   pointer p before it, the frame prefix and a 6-to-15 payload head at p, and
+//   a structural walk from p, with boring's checks and bounds, ending exactly
+//   at EOF. A malformed or too deeply nested item at p is an error, as in
+//   boring. Nothing is decoded: the footer's payload is never materialised,
+//   and the walk's own storage is bounded by the skip limit.
+// - THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are
+//   decoded from the start; when one would START at p, reading stops and the
+//   frame is never decoded. An item spanning p is ordinary data.
+// - EVERY OTHER ITEM IS DECODED AS USUAL, with this reader's tag handling,
+//   stringref resolution and errors -- including a frame spelled in a way the
+//   byte check does not accept. boring's `decode-seq` also has a decoded test
+//   (`boring.frame/index-frame?`) that can drop a last item spelled
+//   differently -- an indefinite-length payload, a frame inside tag 256 -- but
+//   matching it means reproducing boring's semantic decode. boring's writer
+//   never emits those spellings, so this reader does not try.
+//
+// Concatenated sealed files: the final pointer is relative to the start of
+// the LAST file. For two copies of one sealed file -- the case tested -- it
+// names the first frame, which does not end at EOF, so nothing is dropped. In
+// general that holds when the bytes it lands on fail the prefix test or walk
+// cleanly; if they pass the prefix test and walk malformed, this is an error,
+// as in boring.
+
+/// The fixed bytes a sealed frame starts with: tag 27, a 2-array, the text
+/// `boring/index`. A payload array head of 6 to 15 elements follows.
+const FRAME_PREFIX: &[u8] = b"\xd8\x1b\x82\x6cboring/index";
+
+/// boring's structural-skip bound (`Reader.skipLimit` at the default
+/// `maxDepth`): at most this many open containers, and at most this many
+/// consecutive tags. An EMPTY definite array opens no level; an empty definite
+/// map does -- mirrored from `Reader.skipStructural`.
+const SKIP_LIMIT: usize = 1024;
+
+/// An open container of the structural walk. An indefinite STRING is not
+/// one: its chunks are scanned inline, as `Reader.skipIndefiniteChunks` does,
+/// and cost no nesting.
+enum Level {
+    /// A definite container: items still owed.
+    Def(u64),
+    /// An indefinite array.
+    IArr,
+    /// An indefinite map: items seen, so a break after a key is refused.
+    IMap(u64),
+}
+
+/// The argument of head byte `ib`, whose extra bytes start at `pos`: the
+/// argument (None for an indefinite length) and the position after the head.
+fn head(buf: &[u8], pos: usize, ib: u8) -> Result<(Option<u64>, usize), String> {
+    let (major, ai) = (ib >> 5, ib & 0x1f);
+    match ai {
+        0..=23 => Ok((Some(ai as u64), pos)),
+        24..=27 => {
+            let w = 1usize << (ai - 24);
+            let bytes = buf.get(pos..pos + w).ok_or("truncated CBOR head")?;
+            Ok((Some(bytes.iter().fold(0u64, |acc, b| (acc << 8) | *b as u64)), pos + w))
+        }
+        31 if (2..=5).contains(&major) => Ok((None, pos)),
+        _ => Err(format!("malformed CBOR head 0x{ib:02x}")),
+    }
+}
+
+/// Where the item starting at `pos` ends, walking heads only. Refuses what
+/// boring's structural skip (`Reader.skipFrom`) refuses: truncation, reserved
+/// heads, a stray break, a wrong chunk in an indefinite string, an indefinite
+/// map ending after a key, more than `SKIP_LIMIT` nested containers and a
+/// chain of more than `SKIP_LIMIT` tags. Iterative; the stack holds at most
+/// `SKIP_LIMIT + 1` entries.
+fn item_end(buf: &[u8], mut pos: usize) -> Result<usize, String> {
+    let n = buf.len();
+    // The bottom entry is the item itself, so nesting is `stack.len() - 1`.
+    let mut stack = vec![Level::Def(1)];
+    // Consecutive tags just read. A tag owes its payload, and the payload's
+    // head settles the parent, so a tag opens no level.
+    let mut chain = 0usize;
+    fn push(stack: &mut Vec<Level>, level: Level) -> Result<(), String> {
+        stack.push(level);
+        if stack.len() - 1 > SKIP_LIMIT {
+            return Err(format!("nesting deeper than the skip bound ({SKIP_LIMIT})"));
+        }
+        Ok(())
+    }
+    while let Some(top) = stack.last_mut() {
+        if let Level::Def(0) = top {
+            stack.pop();
+            continue;
+        }
+        let ib = *buf.get(pos).ok_or("truncated CBOR item")?;
+        pos += 1;
+        let major = ib >> 5;
+        if ib == 0xff {
+            match top {
+                _ if chain > 0 => {
+                    return Err("break byte outside an indefinite-length item".into())
+                }
+                Level::Def(_) => return Err("break byte outside an indefinite-length item".into()),
+                Level::IMap(seen) if *seen % 2 == 1 => {
+                    return Err("indefinite-length map ends after a key".into())
+                }
+                _ => {}
+            }
+            stack.pop();
+            continue;
+        }
+        if major == 6 {
+            chain += 1;
+            if chain > SKIP_LIMIT {
+                return Err(format!("tag chain longer than the skip bound ({SKIP_LIMIT})"));
+            }
+        } else {
+            chain = 0;
+            match top {
+                Level::Def(k) => *k -= 1,
+                Level::IMap(seen) => *seen += 1,
+                Level::IArr => {}
+            }
+        }
+        let (arg, next) = head(buf, pos, ib)?;
+        pos = next;
+        match (major, arg) {
+            (2 | 3, None) => loop {
+                let c = *buf.get(pos).ok_or("truncated CBOR item")?;
+                pos += 1;
+                if c == 0xff {
+                    break;
+                }
+                if c >> 5 != major || c & 0x1f == 31 {
+                    return Err(format!("indefinite-length string contains a chunk of major {}", c >> 5));
+                }
+                let (len, next) = head(buf, pos, c)?;
+                pos = next;
+                let len = len.unwrap_or(0);
+                if len > (n - pos) as u64 {
+                    return Err("truncated CBOR string".into());
+                }
+                pos += len as usize;
+            },
+            (2 | 3, Some(len)) => {
+                if len > (n - pos) as u64 {
+                    return Err("truncated CBOR string".into());
+                }
+                pos += len as usize;
+            }
+            (4, None) => push(&mut stack, Level::IArr)?,
+            (4, Some(0)) => {}
+            (4, Some(k)) => push(&mut stack, Level::Def(k))?,
+            (5, None) => push(&mut stack, Level::IMap(0))?,
+            (5, Some(k)) => push(&mut stack, Level::Def(k.saturating_mul(2)))?,
+            _ => {} // a tag's payload is the next head; 0, 1 and 7 end here
+        }
+    }
+    Ok(pos)
+}
+
+/// Where boring's index frame starts, judged on bytes alone, or None.
+fn frame_start(bytes: &[u8]) -> Result<Option<usize>, String> {
+    let n = bytes.len();
+    if n < 9 || bytes[n - 9] != 0x48 {
+        return Ok(None);
+    }
+    let p = u64::from_be_bytes(bytes[n - 8..].try_into().unwrap());
+    let k = FRAME_PREFIX.len();
+    if p >= (n - 9) as u64 || p as usize + k >= n {
+        return Ok(None);
+    }
+    let p = p as usize;
+    if !bytes[p..].starts_with(FRAME_PREFIX) || !(0x86..=0x8f).contains(&bytes[p + k]) {
+        return Ok(None);
+    }
+    Ok(if item_end(bytes, p)? == n { Some(p) } else { None })
+}
+
+/// A boring file as the values it holds: every item, stringrefs resolved per
+/// item (each opens its own namespace), the writer's index frame dropped
+/// without being decoded.
+fn read_seq(bytes: &[u8]) -> Result<Vec<Clj>, String> {
+    let n = bytes.len();
+    let frame_at = frame_start(bytes)?;
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let start = n - rest.len();
+        if Some(start) == frame_at {
+            break;
+        }
+        let v: Value = ciborium::from_reader(&mut rest)
+            .map_err(|e| format!("item at offset {start}: {e}"))?;
+        let r = resolve_stringrefs(&v, &mut None)
+            .map_err(|e| format!("item at offset {start}: stringref resolution failed: {e}"))?;
+        out.push(convert(&r));
+    }
+    Ok(out)
+}
+
+/// What a footer edge case must produce.
+enum Want {
+    Items(Vec<Clj>),
+    Error,
+    Check(Box<dyn Fn(&[Clj]) -> Option<String>>),
+}
+
+fn is_frame_record(c: &Clj) -> bool {
+    match c {
+        Clj::Record(name, _) => name == "boring/index",
+        Clj::Other(_, inner) => is_frame_record(inner),
+        _ => false,
+    }
+}
+
+/// Byte strings at the edges of footer recognition, each with what this reader
+/// must return. The same cases as `footer_edge_cases` in
+/// interop/test_read_boring.py, where boring's own answers are noted.
+fn footer_edge_cases(fixture: &[u8], seq_want: &[Clj]) -> Vec<(&'static str, Vec<u8>, Want)> {
+    let ptr = |off: u64| -> Vec<u8> { [&[0x48u8][..], &off.to_be_bytes()[..]].concat() };
+    // A frame at the start of the file: prefix, six-member payload head, the
+    // given member bytes, then the pointer.
+    let frame = |members: &[u8], off: u64| -> Vec<u8> {
+        [FRAME_PREFIX, &[0x86][..], members, &ptr(off)[..]].concat()
+    };
+    let nested = |head: u8, k: usize, inner: u8| -> Vec<u8> {
+        let mut m = vec![head; k];
+        m.push(inner);
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m
+    };
+    // 1022 one-element arrays around an empty indefinite string of `head`.
+    let nested2 = |head: u8| -> Vec<u8> {
+        let mut m = vec![0x81u8; 1022];
+        m.extend_from_slice(&[head, 0xff, 0, 0, 0, 0]);
+        m
+    };
+    let p = u64::from_be_bytes(fixture[fixture.len() - 8..].try_into().unwrap()) as usize;
+    let indefinite = [&fixture[..p + 16], &[0x9f][..], &fixture[p + 17..], &[0xff][..]].concat();
+    let zeros = [0u8; 5];
+    let in_bstr = frame(&zeros, 2);
+    let one_frame_item = || -> Want {
+        Want::Check(Box::new(|got: &[Clj]| {
+            if got.len() == 1 && is_frame_record(&got[0]) {
+                None
+            } else {
+                Some(format!("expected one boring/index record, got {got:?}"))
+            }
+        }))
+    };
+    let first3 = seq_want.to_vec();
+    vec![
+        // A 31-byte byte string whose content IS a complete frame pointing at
+        // offset 2. No top-level item starts there, so it is data.
+        (
+            "frame inside a byte string",
+            [&[0x58, 0x1f][..], &in_bstr[..]].concat(),
+            Want::Items(vec![Clj::Bytes(in_bstr.clone())]),
+        ),
+        // The pointer nested in an array as the last payload member. The byte
+        // test passes and the frame starts at a top-level boundary.
+        (
+            "pointer nested in the payload",
+            [&[0x00][..], &frame(&[0, 0, 0, 0, 0, 0x81], 1)[..]].concat(),
+            Want::Items(vec![Clj::Int(0)]),
+        ),
+        // Malformed candidates are errors, as in boring's structural skip.
+        ("indefinite string with a wrong chunk", frame(&[0x5f, 0x00, 0xff, 0, 0, 0, 0], 0), Want::Error),
+        ("indefinite map ending after a key", frame(&[0xbf, 0x00, 0xff, 0, 0, 0, 0], 0), Want::Error),
+        // 1024 open containers: the frame's pair and payload are two, so 1022
+        // more are accepted (frame consumed, no items) and 1023 refused.
+        ("nesting at the skip bound", frame(&nested(0x81, 1022, 0x00), 0), Want::Items(vec![])),
+        ("nesting past the skip bound", frame(&nested(0x81, 1023, 0x00), 0), Want::Error),
+        // An empty definite array opens no level, an empty definite map does.
+        ("empty array at the skip bound", frame(&nested(0x81, 1022, 0x80), 0), Want::Items(vec![])),
+        ("empty map past the skip bound", frame(&nested(0x81, 1022, 0xa0), 0), Want::Error),
+        // An indefinite STRING is not a container: its chunks are scanned
+        // inline and cost no nesting, so one at the bound is accepted.
+        ("indefinite byte string at the skip bound", frame(&nested2(0x5f), 0), Want::Items(vec![])),
+        ("indefinite text string at the skip bound", frame(&nested2(0x7f), 0), Want::Items(vec![])),
+        // Consecutive tags: 1024 accepted, 1025 refused.
+        ("tag chain at the skip bound", frame(&nested(0xc6, 1024, 0x00), 0), Want::Items(vec![])),
+        ("tag chain past the skip bound", frame(&nested(0xc6, 1025, 0x00), 0), Want::Error),
+        // Frames boring's WRITER never emits are returned as items; boring's
+        // decode-seq may drop them through its decoded test.
+        (
+            "indefinite-length frame payload",
+            indefinite,
+            Want::Check(Box::new(move |got: &[Clj]| {
+                if got.len() == 4
+                    && is_frame_record(&got[3])
+                    && first3.iter().zip(got).all(|(a, b)| clj_eq(a, b))
+                {
+                    None
+                } else {
+                    Some(format!("expected 3 items and the frame, got {} items", got.len()))
+                }
+            })),
+        ),
+        ("frame under tag 55799", [&[0xd9, 0xd9, 0xf7][..], &frame(&zeros, 0)[..]].concat(), one_frame_item()),
+        ("frame under tag 256", [&[0xd9, 0x01, 0x00][..], &frame(&zeros, 0)[..]].concat(), one_frame_item()),
+    ]
+}
+
+/// Equality with maps compared as maps -- unordered -- all the way down. The
+/// derived `PartialEq` compares a map's entries positionally, which is right
+/// for pinning one file's bytes but not what a map means.
+fn clj_eq(a: &Clj, b: &Clj) -> bool {
+    match (a, b) {
+        (Clj::Map(x), Clj::Map(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| {
+                    y.iter().any(|(k2, v2)| clj_eq(k, k2) && clj_eq(v, v2))
+                })
+        }
+        (Clj::Array(x), Clj::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| clj_eq(p, q))
+        }
+        (Clj::Record(n, x), Clj::Record(m, y)) => n == m && clj_eq(x, y),
+        _ => a == b,
+    }
+}
+
+fn kw(s: &str) -> Clj {
+    Clj::Keyword(s.into())
+}
+
+fn map(entries: Vec<(Clj, Clj)>) -> Clj {
+    Clj::Map(entries)
+}
+
+/// The `write-seq!` fixture: a header and two items, sealed with an index.
+fn check_seq_fixture(bytes: &[u8], failures: &mut Vec<String>, edge_cases: &mut usize) {
+    // The fixture must carry a frame, or what follows proves nothing about it.
+    match frame_start(bytes) {
+        Ok(Some(_)) => {}
+        _ => failures.push("seq fixture carries no sealed index frame".into()),
+    }
+
+    let items = match read_seq(bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            failures.push(format!("seq fixture: {e}"));
+            return;
+        }
+    };
+    let want = vec![
+        map(vec![
+            (kw("format"), Clj::Str("boring/seq-fixture".into())),
+            (kw("version"), Clj::Int(1)),
+            (kw("count"), Clj::Int(2)),
+        ]),
+        // The keyword :x and the STRING ":x" are two keys of one map.
+        map(vec![
+            (kw("id"), Clj::Int(1)),
+            (kw("name"), Clj::Str("alpha".into())),
+            (kw("x"), Clj::Str("keyword key".into())),
+            (Clj::Str(":x".into()), Clj::Str("string key".into())),
+            (kw("tags"), Clj::Array(vec![kw("a"), kw("b")])),
+            (
+                kw("nested"),
+                map(vec![(
+                    kw("inner"),
+                    map(vec![(kw("depth"), Clj::Int(2)), (kw("ok"), Clj::Bool(true))]),
+                )]),
+            ),
+        ]),
+        map(vec![
+            (kw("id"), Clj::Int(2)),
+            (kw("name"), Clj::Str("beta".into())),
+            (kw("x"), kw("kw-value")),
+            (
+                kw("tags"),
+                Clj::Array(vec![
+                    Clj::Symbol("my.ns/sym".into()),
+                    Clj::Str("str".into()),
+                    Clj::Null,
+                ]),
+            ),
+            (
+                kw("nested"),
+                map(vec![(
+                    kw("inner"),
+                    map(vec![
+                        (kw("depth"), Clj::Int(3)),
+                        (kw("path"), Clj::Array(vec![kw("a"), Clj::Str("a".into())])),
+                    ]),
+                )]),
+            ),
+            (kw("samples"), Clj::Array((0..150).map(Clj::Int).collect())),
+        ]),
+    ];
+    if items.len() != want.len() {
+        failures.push(format!(
+            "seq: expected {} items, got {}{}",
+            want.len(),
+            items.len(),
+            if items.len() == want.len() + 1 { " -- the index frame was returned as data" } else { "" }
+        ));
+    }
+    for (i, (w, g)) in want.iter().zip(&items).enumerate() {
+        if !clj_eq(w, g) {
+            failures.push(format!("seq[{i}]: expected {w:?}, got {g:?}"));
+        }
+    }
+    // The two :x keys stay two entries.
+    if let Some(Clj::Map(m)) = items.get(1) {
+        if m.len() != 6 {
+            failures.push(format!("seq[1]: expected 6 entries, got {}", m.len()));
+        }
+    }
+
+    // Two copies of the sealed fixture back to back. The final pointer is
+    // relative to the start of the LAST copy, so it names the FIRST frame,
+    // which does not end at EOF: no frame is stripped and both come back as
+    // items, as boring's own decode-seq reports them.
+    let twice = [bytes, bytes].concat();
+    match read_seq(&twice) {
+        Ok(t) if t.len() == 2 * want.len() + 2 => {}
+        Ok(t) => failures.push(format!(
+            "concatenated batches: expected {} items, got {}",
+            2 * want.len() + 2,
+            t.len()
+        )),
+        Err(e) => failures.push(format!("concatenated batches: {e}")),
+    }
+
+    let cases = footer_edge_cases(bytes, &want);
+    *edge_cases = cases.len();
+    for (name, data, want) in cases {
+        match (read_seq(&data), want) {
+            (Err(_), Want::Error) => {}
+            (Ok(got), Want::Items(w)) => {
+                if got.len() != w.len() || !w.iter().zip(&got).all(|(a, b)| clj_eq(a, b)) {
+                    failures.push(format!("{name}: expected {w:?}, got {got:?}"));
+                }
+            }
+            (Ok(got), Want::Check(f)) => {
+                if let Some(m) = f(&got) {
+                    failures.push(format!("{name}: {m}"));
+                }
+            }
+            (Ok(got), Want::Error) => failures.push(format!("{name}: expected an error, got {got:?}")),
+            (Err(e), _) => failures.push(format!("{name}: unexpected error {e}")),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ checking
 
 fn as_map(v: &Clj) -> BTreeMap<String, Clj> {
@@ -327,39 +788,46 @@ fn as_map(v: &Clj) -> BTreeMap<String, Clj> {
     out
 }
 
-fn main() -> ExitCode {
-    let path = match std::env::args().nth(1) {
-        Some(p) => p,
-        None => {
-            eprintln!("usage: read-boring <fixture.cbor>");
-            return ExitCode::from(2);
-        }
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("cannot read {path}: {e}");
-            return ExitCode::from(2);
-        }
-    };
+fn read_file(path: &str) -> Result<Vec<u8>, ExitCode> {
+    std::fs::read(path).map_err(|e| {
+        eprintln!("cannot read {path}: {e}");
+        ExitCode::from(2)
+    })
+}
 
-    let raw: Value = match ciborium::from_reader(&bytes[..]) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("not valid CBOR: {e}");
-            return ExitCode::from(1);
-        }
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != 2 {
+        eprintln!("usage: read-boring <fixture.cbor> <seq_fixture.cbor>");
+        return ExitCode::from(2);
+    }
+    let bytes = match read_file(&args[0]) {
+        Ok(b) => b,
+        Err(c) => return c,
     };
-    let resolved = match resolve_stringrefs(&raw, &mut None) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("stringref resolution failed: {e}");
-            return ExitCode::from(1);
-        }
+    let seq_bytes = match read_file(&args[1]) {
+        Ok(b) => b,
+        Err(c) => return c,
     };
-    let top = as_map(&convert(&resolved));
 
     let mut failures: Vec<String> = Vec::new();
+
+    // The single-value fixture, read as what every boring file is: a
+    // sequence. `encode` writes one item and no frame.
+    let items = match read_seq(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{}: {e}", args[0]);
+            return ExitCode::from(1);
+        }
+    };
+    if items.len() != 1 {
+        failures.push(format!("{}: expected 1 item, got {}", args[0], items.len()));
+    }
+    let top = items.first().map(as_map).unwrap_or_default();
+
+    let mut edge_cases = 0usize;
+    check_seq_fixture(&seq_bytes, &mut failures, &mut edge_cases);
     // A macro rather than a closure: a closure capturing `failures` mutably
     // would hold that borrow for the rest of the function, and the set check
     // below needs to push too.
@@ -510,7 +978,10 @@ fn main() -> ExitCode {
     }
 
     if failures.is_empty() {
-        println!("ok — 22 values read from boring's CBOR by Rust/ciborium");
+        println!(
+            "ok — 22 values read from boring's CBOR by Rust/ciborium, \
+             a 3-item write-seq! sequence and {edge_cases} footer edge cases"
+        );
         ExitCode::SUCCESS
     } else {
         println!("FAIL — {} problem(s):", failures.len());

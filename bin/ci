@@ -181,55 +181,72 @@ stage_index_mutants () {
 }
 
 stage_interop () {
+  # THE FIXTURES MUST BE TRACKED before they are regenerated. The committed-
+  # copy checks below are `git diff`, which ignores an UNTRACKED file: a commit
+  # deleting `seq_fixture.cbor` would have it rewritten here as an untracked
+  # file, both readers would read that fresh copy, and every gate would pass
+  # against bytes nobody reviewed.
+  run interop-fixtures-tracked git ls-files --error-unmatch -- \
+      interop/fixture.cbor interop/seq_fixture.cbor interop/canonical_fixture.cbor
+  # THE READ FIXTURES ARE REGENERATED FIRST, for the same reason the canonical
+  # one below is, and it was NOT until a doc audit found the gap. A committed
+  # `fixture.cbor` that nothing rebuilds turns `test_read_boring.py` into a
+  # test of cbor2 against a frozen snapshot: it cannot fail on a boring
+  # regression, which is the only regression it exists to catch.
+  #
+  # It had already gone stale. The record wire name changed from
+  # `gen_interop_fixture.Point` to `gen-interop-fixture/Point` when record
+  # names stopped being munged -- a deliberate, documented change (see
+  # `boring.data/record-type-name`) -- and the fixture, both reference
+  # readers and CI all carried on green against bytes no current version of
+  # boring writes.
+  #
+  # Regeneration needs only the JVM, so it runs whether or not Python can.
+  run interop-read-fixture bin/regen-interop
+  run interop-read-fixture-committed \
+      git diff --exit-code -- interop/fixture.cbor interop/seq_fixture.cbor
+  # A stronger claim than "cbor2 can read us": that boring and cbor2 emit
+  # the IDENTICAL octet sequence for a canonical encoding. A reader can be
+  # wrong in the same direction as the writer and the round trip still
+  # closes; two independent encoders agreeing byte for byte cannot.
+  #
+  # REGENERATED FIRST, and that is the whole gate. The fixture carries
+  # boring's bytes, so a checked-in one turns this into a test of cbor2
+  # against a frozen snapshot -- it cannot fail on a boring regression, which
+  # is the only regression it exists to catch. Found by asking the question
+  # this project keeps having to ask: can this test fail?
+  run interop-fixture clojure -Sdeps '{:paths ["src" "interop" "target/classes"]}' \
+      -M -m gen-canonical-fixture
+  # The regenerated fixture must MATCH the committed one. Two different
+  # failures hide in the gap, and both were live:
+  #
+  #   - the generator is not reproducible. It was not: `order-mixed-majors`
+  #     was a 9-entry map literal -- one past the array-map threshold, so a
+  #     PersistentHashMap -- with a byte-array key, which hashes by IDENTITY.
+  #     Its slot moved every JVM run, so the fixture came out different every
+  #     time and every `bin/ci` run silently dirtied the tree.
+  #   - the committed fixture is STALE against the current encoder, which the
+  #     header of gen_canonical_fixture.clj says must never happen and which
+  #     nothing checked.
+  #
+  # Neither shows up in the checkers below, because they read the file that
+  # was just written. Without this the requirement was documentation.
+  run interop-fixture-committed \
+      git diff --exit-code -- interop/canonical_fixture.cbor
+  # IMPORTABLE, not merely installed: CircleCI prints cbor2's distribution
+  # metadata, which a broken install still has. Under CI a reader that cannot
+  # run is a FAILURE, as for Rust below -- a required gate that skips itself
+  # reports green on nothing.
   if python3 -c "import cbor2" 2>/dev/null; then
-    # THE READ FIXTURE IS REGENERATED FIRST, for the same reason the canonical
-    # one below is, and it was NOT until a doc audit found the gap. A committed
-    # `fixture.cbor` that nothing rebuilds turns `test_read_boring.py` into a
-    # test of cbor2 against a frozen snapshot: it cannot fail on a boring
-    # regression, which is the only regression it exists to catch.
-    #
-    # It had already gone stale. The record wire name changed from
-    # `gen_interop_fixture.Point` to `gen-interop-fixture/Point` when record
-    # names stopped being munged -- a deliberate, documented change (see
-    # `boring.data/record-type-name`) -- and the fixture, both reference
-    # readers and CI all carried on green against bytes no current version of
-    # boring writes.
-    run interop-read-fixture bin/regen-interop
-    run interop-read-fixture-committed \
-        git diff --exit-code -- interop/fixture.cbor
     run interop-python python3 interop/test_read_boring.py
-    # A stronger claim than "cbor2 can read us": that boring and cbor2 emit
-    # the IDENTICAL octet sequence for a canonical encoding. A reader can be
-    # wrong in the same direction as the writer and the round trip still
-    # closes; two independent encoders agreeing byte for byte cannot.
-    #
-    # REGENERATED FIRST, and that is the whole gate. The fixture carries
-    # boring's bytes, so a checked-in one turns this into a test of cbor2
-    # against a frozen snapshot -- it cannot fail on a boring regression, which
-    # is the only regression it exists to catch. Found by asking the question
-    # this project keeps having to ask: can this test fail?
-    run interop-fixture clojure -Sdeps '{:paths ["src" "interop" "target/classes"]}' \
-        -M -m gen-canonical-fixture
-    # The regenerated fixture must MATCH the committed one. Two different
-    # failures hide in the gap, and both were live:
-    #
-    #   - the generator is not reproducible. It was not: `order-mixed-majors`
-    #     was a 9-entry map literal -- one past the array-map threshold, so a
-    #     PersistentHashMap -- with a byte-array key, which hashes by IDENTITY.
-    #     Its slot moved every JVM run, so the fixture came out different every
-    #     time and every `bin/ci` run silently dirtied the tree.
-    #   - the committed fixture is STALE against the current encoder, which the
-    #     header of gen_canonical_fixture.clj says must never happen and which
-    #     nothing checked.
-    #
-    # Neither shows up in the checkers below, because they read the file that
-    # was just written. Without this the requirement was documentation.
-    run interop-fixture-committed \
-        git diff --exit-code -- interop/canonical_fixture.cbor
     run interop-canonical python3 interop/test_canonical_bytes.py
+  elif [ -n "${CI:-}" ]; then
+    echo "──▶ interop-python"
+    echo "   FAILED — cbor2 does not import, and CI must not skip a required reader"
+    FAILED+=("interop-python-missing")
   else
-    echo "\u2500\u2500\u25b6 interop-python"
-    echo "   SKIPPED - python3 cbor2 not installed (pip install cbor2)"
+    echo "──▶ interop-python"
+    echo "   SKIPPED — python3 cannot import cbor2 (pip install cbor2)"
   fi
 }
 
@@ -239,7 +256,7 @@ stage_interop () {
 stage_interop_rust () {
   if command -v cargo >/dev/null 2>&1; then
     run interop-rust cargo run --quiet --manifest-path interop/rust/Cargo.toml \
-        --bin read-boring -- interop/fixture.cbor
+        --bin read-boring -- interop/fixture.cbor interop/seq_fixture.cbor
     # A THIRD independent encoder over the canonical corpus. Two encoders
     # agreeing cannot see a mistake they share, and boring and cbor2 do share
     # one: both flatten every NaN to f97e00, which the Python gate is

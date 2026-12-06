@@ -3227,6 +3227,26 @@ public final class Writer {
         writeString(s);   // writeString handles the stringref substitution
     }
 
+    /**
+     * A symbol whose printed text starts with ':' -- `(symbol ":a")`, or a
+     * namespace starting with ':' as in `(symbol ":a" "b")` -- is refused.
+     *
+     * Tag 39 tells a keyword from a symbol by exactly that leading ':', so
+     * writing one would read back as the KEYWORD with the same spelling: a
+     * different value, with nothing raised. It is not valid EDN or Clojure
+     * syntax either -- `(read-string (pr-str (symbol ":a")))` is `:a` too --
+     * so there is no faithful encoding to choose, and boring declines to write
+     * an approximation, as it does for a sorted map with a custom comparator.
+     */
+    private static RuntimeException colonSymbol(String s) {
+        return Err.of("unsupported-type",
+            "boring: cannot encode the symbol " + s + " -- its text starts with"
+            + " ':', which tag 39 reserves for keywords, so it would decode as the"
+            + " keyword " + s + ". Such a symbol is not readable as a symbol in"
+            + " Clojure or EDN either; use a keyword or a string.",
+            "class", clojure.lang.Symbol.class.getName());
+    }
+
     // ---- dispatch -----------------------------------------------------------
 
     /**
@@ -3298,8 +3318,9 @@ public final class Writer {
             return;
         }
         if (c == clojure.lang.Symbol.class) {
-            clojure.lang.Symbol s = (clojure.lang.Symbol) x;
-            writeIdent(s.toString());
+            String s = x.toString();   // "ns/name"; Symbol caches this
+            if (!s.isEmpty() && s.charAt(0) == ':') throw colonSymbol(s);
+            writeIdent(s);
             return;
         }
         if (c == byte[].class)  { writeBytes((byte[]) x); return; }

@@ -23,8 +23,35 @@ here.
   before writers. The Python and Rust reference readers unwrap the marker to a
   plain list.
 
+- **A symbol whose text starts with `:` is refused at write time.**
+  `(symbol ":score")` was written as tag 39 `":score"`, the bytes of the keyword
+  `:score`, and read back as that keyword. A namespace starting with `:`, as in
+  `(symbol ":a" "b")`, did the same. Neither is valid EDN or Clojure syntax.
+  The JVM, ClojureScript and Jolt writers now raise `:boring/unsupported-type`
+  for such a symbol as a value (tag 39). No valid value changes bytes.
+  Keywords, including `(keyword ":x")`, and symbols with a `:` elsewhere are
+  unaffected, and so is a `tagged-literal` whose tag is such a symbol: its tag
+  is written as a tag-27 type name, which is text, not tag 39. Old data
+  holding such a symbol already decoded as the keyword and still does. See
+  [doc/COMPATIBILITY.md](doc/COMPATIBILITY.md).
+- **Python reference reader: `Keyword` and `Symbol` no longer equal a plain
+  `str`.** `Keyword(":x") == ":x"` was `True`, so `{Keyword(":x"): 1, ":x": 2}`
+  held one entry. They still subclass `str`, but compare and hash only as their
+  own type. Look keyword keys up with `Keyword(":x")`.
+
 ### Added
 
+- **The Python and Rust reference readers read CBOR sequences.** Python has
+  `loads_seq`, `load_seq`, `iter_loads` and `iter_load`; the Rust reader reads
+  every file as a sequence. Both consume the index frame `write-seq!` seals by
+  default, instead of returning it as an extra item: they consume any final
+  top-level item that passes the byte check for the frame boring's writer
+  emits, the check boring's `decode-seq` makes first. Every other item goes
+  through the reader's usual decoding, including its tag handling and errors,
+  so a frame spelled in a way boring's writer never emits is decoded as an
+  item.
+  A new fixture, `interop/seq_fixture.cbor`, is written by `write-seq!` and
+  checked by both. See [doc/INTEROP.md](doc/INTEROP.md).
 - **Jolt covers what the JVM does.**
   - **Coverage.** All CBOR input, every type and profile the JVM writes, and the JVM's options, registries, writer and reader API, including `write-seq!` with its sealed index and `build-index`. Errors carry the JVM's `:type` keywords, and the bytes match the JVM's.
   - **Testing.** `test-jolt/check.sh` compares Jolt with the JVM on a corpus of every value type under each profile, and runs the shared cljc suites on Jolt.
