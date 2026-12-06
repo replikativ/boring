@@ -243,20 +243,38 @@ with no enclosing array. `loads` reads only the first. `loads_seq`, `load_seq`,
 By default `write-seq!` also seals an [offset index](INDEX.md) after the
 items: one more top-level item, `27(["boring/index", [..., data-end]])`. It is
 metadata, so a reader that returns it reads N records as N+1. The sequence
-readers consume it the way boring does, from the end of the file and without
-decoding it:
+readers drop it by boring's own rules, so they return the items boring's
+`decode-seq` returns.
+
+First, a candidate offset `p` is found from the end of the file, on bytes
+alone:
 
 1. The final 9 bytes are `0x48` and an 8-byte big-endian offset `p`.
 2. `p` lies before those 9 bytes.
 3. The bytes at `p` are the frame prefix `d8 1b 82 6c "boring/index"` and a
    payload array head of 6 to 15 elements (`0x86`–`0x8f`).
-4. The item at `p` ends exactly at the end of the file.
+4. Walking CBOR heads from `p` ends exactly at the end of the file. A
+   malformed item at `p` is an error, as it is in boring.
 
-The fourth check matters when sealed files are concatenated. The final
-pointer is relative to the last file, so it names an earlier frame, which does
-not end at the end of the file. Then no frame is consumed: every frame is
-returned as an item, as boring's own `decode-seq` returns them. Because the
-frame is found from the end, `iter_load` reads the whole file before yielding.
+Then the items are read from the start. When an item would start at `p`, the
+rest of the file is the frame: reading stops, and the frame is never decoded.
+A candidate only counts at such a boundary. An item that spans `p` is data and
+is read whole; a 31-byte byte string can contain a complete frame.
+
+Last, the final item is also dropped if it decodes to a `boring/index` frame
+whose payload has 6 to 15 elements and ends in an 8-byte pointer to that
+item's own offset. That catches a payload array written with indefinite length,
+which ends the file in `0xff` and fails the byte checks. boring's writers do not
+produce it; boring's readers, and these, accept it.
+
+When sealed files are concatenated, the final pointer is relative to the start
+of the last file. In the joined file it does not give the final frame's
+offset, so no check passes and every frame is returned as an item, as boring's
+`decode-seq` returns them. Because the frame is found from the end,
+`iter_load` reads the whole file before yielding.
+
+The tests pin each of these cases with literal bytes, in Python and in Rust,
+and boring's `decode-seq` gives the same answers.
 
 Run it yourself:
 
@@ -288,10 +306,11 @@ cargo run --manifest-path interop/rust/Cargo.toml --bin read-boring -- \
     interop/fixture.cbor interop/seq_fixture.cbor
 ```
 
-It reads every file as a sequence. `ciborium::from_reader` reads one item from
-a `&mut &[u8]` and leaves the slice after it, so a loop yields every item and
-its offset. If the last item passes the checks listed under
-[Sequences](#sequences), it is the index frame and is dropped. `Clj::Keyword`
+It reads every file as a sequence, by the rules listed under
+[Sequences](#sequences). `ciborium::from_reader` reads one item from a
+`&mut &[u8]` and leaves the slice after it, so a loop yields every item and its
+offset; the candidate frame is checked on bytes and skipped without being
+decoded. `Clj::Keyword`
 and `Clj::Str` are separate variants, so the keyword `:x` and the string `":x"`
 stay separate map keys.
 

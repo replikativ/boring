@@ -42,9 +42,11 @@ here.
 - **The Python and Rust reference readers read CBOR sequences.** Python has
   `loads_seq`, `load_seq`, `iter_loads` and `iter_load`; the Rust reader reads
   every file as a sequence. Both consume the index frame `write-seq!` seals by
-  default, with the same checks as boring's own reader, instead of returning it
-  as an extra item. A new fixture, `interop/seq_fixture.cbor`, is written by
-  `write-seq!` and checked by both. See [doc/INTEROP.md](doc/INTEROP.md).
+  default, by the same rules as boring's own `decode-seq`, instead of
+  returning it as an extra item: a byte-level check from the end of the file
+  that only counts at an item boundary, and a check of the decoded last item.
+  A new fixture, `interop/seq_fixture.cbor`, is written by `write-seq!` and
+  checked by both. See [doc/INTEROP.md](doc/INTEROP.md).
 - **Jolt covers what the JVM does.**
   - **Coverage.** All CBOR input, every type and profile the JVM writes, and the JVM's options, registries, writer and reader API, including `write-seq!` with its sealed index and `build-index`. Errors carry the JVM's `:type` keywords, and the bytes match the JVM's.
   - **Testing.** `test-jolt/check.sh` compares Jolt with the JVM on a corpus of every value type under each profile, and runs the shared cljc suites on Jolt.

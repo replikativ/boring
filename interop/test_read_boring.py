@@ -135,10 +135,10 @@ def check_sequence(failures):
     if loads_seq(raw[:tail_ptr]) != items:
         failures.append("the unsealed prefix reads differently from the sealed file")
 
-    # Two sealed batches back to back. The second frame's pointer is relative
-    # to ITS batch, so it names the FIRST frame, which does not end at EOF:
-    # neither frame is stripped, and both come back as items -- exactly as
-    # boring's decode-seq reports it. Stripping the first would hide data.
+    # Two sealed batches back to back. The final pointer is relative to the
+    # start of the LAST batch, so it does not name the final frame's offset:
+    # no frame is stripped, and both come back as items -- exactly as boring's
+    # decode-seq reports it.
     twice = loads_seq(raw + raw)
     if len(twice) != 2 * len(SEQ_EXPECTED) + 2:
         failures.append(f"concatenated batches: expected {2 * len(SEQ_EXPECTED) + 2}"
@@ -207,6 +207,68 @@ EXPECTED = {
 }
 
 
+FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
+
+
+def footer_edge_cases(fixture):
+    """Byte strings at the edges of footer recognition, each with what
+    boring's own `decode-seq` returns for it: a list of items, or "raises".
+    Mirrored in interop/rust/src/main.rs; boring's answers were checked on the
+    JVM when these were written."""
+    ptr = lambda off: b"\x48" + off.to_bytes(8, "big")
+    # The frame's payload head is the byte after the 16-byte prefix.
+    p = int.from_bytes(fixture[-8:], "big")
+    indefinite = fixture[:p + 16] + b"\x9f" + fixture[p + 17:] + b"\xff"
+    return [
+        # A 31-byte byte string whose content IS a complete frame pointing at
+        # offset 2, ending at EOF. The candidate is real, but no top-level item
+        # starts at 2, so it is data: one item, the byte string.
+        ("frame inside a byte string",
+         b"\x58\x1f" + FRAME_PREFIX + b"\x86" + b"\x00" * 5 + ptr(2),
+         [FRAME_PREFIX + b"\x86" + b"\x00" * 5 + ptr(2)]),
+        # A frame whose last payload member is an ARRAY holding the pointer. The
+        # byte test passes -- the file still ends in 0x48 and the pointer -- and
+        # the frame starts at a top-level boundary, so it is the footer.
+        ("pointer nested in the payload",
+         b"\x00" + FRAME_PREFIX + b"\x86" + b"\x00" * 5 + b"\x81" + ptr(1),
+         [0]),
+        # Malformed candidates raise, as boring's structural skip does: an
+        # indefinite byte string holding an integer chunk, and an indefinite
+        # map that ends after a key.
+        ("indefinite string with a wrong chunk",
+         FRAME_PREFIX + b"\x86\x5f\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
+        ("indefinite map ending after a key",
+         FRAME_PREFIX + b"\x86\xbf\x00\xff" + b"\x00" * 4 + ptr(0), "raises"),
+        # The fixture with its frame's payload written indefinite-length. The
+        # byte test fails, the decoded last item is still the frame.
+        ("indefinite-length frame payload", indefinite, SEQ_EXPECTED),
+    ]
+
+
+def check_footer_edges(failures):
+    """Returns the number of cases checked."""
+    with open(SEQ_FIXTURE, "rb") as fp:
+        fixture = fp.read()
+    cases = footer_edge_cases(fixture)
+    for name, data, want in cases:
+        try:
+            got = loads_seq(data)
+        except ValueError as e:
+            got = "raises"
+            detail = str(e)
+        else:
+            detail = None
+        if want == "raises" or got == "raises":
+            if got != want:
+                failures.append(f"{name}: expected {want!r}, got {got!r}"
+                                + (f" ({detail})" if detail else ""))
+            continue
+        m = deep_mismatch(name, want, got)
+        if m:
+            failures.append(m)
+    return len(cases)
+
+
 def main():
     with open(FIXTURE, "rb") as fp:
         actual = load(fp)
@@ -254,6 +316,7 @@ def main():
 
     check_identifiers(failures)
     check_sequence(failures)
+    edge_cases = check_footer_edges(failures)
 
     if failures:
         print(f"FAIL — {len(failures)} problem(s):")
@@ -262,7 +325,8 @@ def main():
         return 1
 
     print(f"ok — {len(EXPECTED)} values read from boring's CBOR by Python, "
-          f"and a {len(SEQ_EXPECTED)}-item write-seq! sequence")
+          f"and a {len(SEQ_EXPECTED)}-item write-seq! sequence with "
+          f"{edge_cases} footer edge cases")
     return 0
 
 

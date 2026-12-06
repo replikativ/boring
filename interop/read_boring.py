@@ -201,22 +201,36 @@ def load(fp):
 # metadata, never data: a reader that returns it as an item reads a file of N
 # records as N+1.
 #
-# It is recognised the way boring recognises it (`boring.frame/footer-start`),
-# from the END and without decoding anything, so a forged frame cannot make
-# this allocate:
+# The rules below are boring's own `decode-seq` (`boring.core/decode-seq`,
+# `boring.frame/footer-start` and `index-frame?`), so this returns the items
+# boring returns.
+#
+# THE CANDIDATE, found from the end without decoding anything, so a forged
+# frame cannot make this allocate:
 #
 #   1. the final 9 bytes are 0x48 and an 8-byte big-endian pointer p;
 #   2. p lies inside the file, before those 9 bytes;
 #   3. the bytes at p are the frame's fixed prefix -- tag 27, a 2-array, the
 #      text "boring/index" -- and a payload array head of 6 to 15 elements;
-#   4. the item starting at p ends exactly at the end of the file.
+#   4. the item starting at p ends exactly at the end of the file, found by
+#      walking heads. A malformed item there RAISES, as it does in boring.
 #
-# The fourth is the one that matters for concatenated files. Two sealed
-# batches written back to back carry two frames, and the final pointer is
-# relative to the SECOND batch, so it names the first frame -- which does not
-# end at EOF. Neither is stripped: both come back as `Record("boring/index",
-# ...)` items, exactly as boring's own `decode-seq` returns them. Stripping a
-# frame that does not end the file could hide the data after it.
+# THE CANDIDATE ONLY ENDS THE SEQUENCE AT A TOP-LEVEL BOUNDARY. Items are read
+# from the start; when one would START at p, the rest of the file is the frame
+# and reading stops. An item that spans p is ordinary data and is read whole:
+# a 31-byte byte string can hold a perfect frame, pointer and all.
+#
+# THE FALLBACK. A frame whose payload array is written indefinite-length
+# (`9f ... ff`) fails the byte test, since the file then ends in 0xff. So the
+# LAST item is also dropped if it decodes to a `boring/index` record whose
+# payload is a list of 6 to 15 elements ending in an 8-byte pointer to the
+# offset that item starts at. boring's writers never produce this; boring's
+# readers accept it, and so does this one.
+#
+# Concatenated sealed files keep every frame. The final pointer is relative to
+# the start of the LAST file, so in the joined file it does not name the final
+# frame's offset: neither test passes, and each frame comes back as a
+# `Record("boring/index", ...)` item, as boring's `decode-seq` returns it.
 
 _FRAME_PREFIX = bytes([0xd8, 0x1b, 0x82, 0x6c]) + b"boring/index"
 _FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
@@ -225,29 +239,41 @@ _FRAME_PAYLOAD_HEADS = range(0x86, 0x90)    # arrays of 6..15 elements
 def _item_end(buf, pos):
     """Where the CBOR item starting at `pos` ends, walking heads only.
 
-    Iterative rather than recursive, so a deeply nested item cannot exhaust
-    Python's stack. Content is not validated here -- cbor2 does that when the
-    item is decoded -- only the structure needed to find the boundary."""
+    Checks what boring's structural skip (`Reader.skipFrom`) checks, and raises
+    `ValueError` where it does: a truncated item, a reserved head, a break
+    outside an indefinite-length item, a chunk of an indefinite-length string
+    that is not a definite string of the same major type, and an
+    indefinite-length map that ends after a key. Iterative, so a deeply nested
+    item cannot exhaust Python's stack."""
     n = len(buf)
-    # Items still owed at each open level; -1 is an indefinite container (or
-    # indefinite string), closed by a break byte.
-    stack = [1]
+    # Open levels: ["def", items still owed], ["iarr", 0], ["imap", items
+    # seen], or ["istr", major].
+    stack = [["def", 1]]
     while stack:
-        if stack[-1] == 0:
+        top = stack[-1]
+        if top[0] == "def" and top[1] == 0:
             stack.pop()
             continue
         if pos >= n:
             raise ValueError("truncated CBOR item")
         ib = buf[pos]
         pos += 1
+        major, ai = ib >> 5, ib & 0x1f
         if ib == 0xff:
-            if stack[-1] != -1:
-                raise ValueError("break byte outside an indefinite container")
+            if top[0] == "def":
+                raise ValueError("break byte outside an indefinite-length item")
+            if top[0] == "imap" and top[1] % 2:
+                raise ValueError("indefinite-length map ends after a key")
             stack.pop()
             continue
-        if stack[-1] > 0:
-            stack[-1] -= 1
-        major, ai = ib >> 5, ib & 0x1f
+        if top[0] == "istr":
+            if major != top[1] or ai == 31:
+                raise ValueError(f"indefinite-length string contains a chunk of "
+                                 f"major {major}")
+        elif top[0] == "def":
+            top[1] -= 1
+        else:
+            top[1] += 1
         if ai < 24:
             arg = ai
         elif ai <= 27:
@@ -262,23 +288,24 @@ def _item_end(buf, pos):
             raise ValueError(f"malformed CBOR head 0x{ib:02x}")
         if major in (2, 3):
             if arg is None:
-                stack.append(-1)
+                stack.append(["istr", major])
+            elif arg > n - pos:
+                raise ValueError("truncated CBOR string")
             else:
                 pos += arg
-                if pos > n:
-                    raise ValueError("truncated CBOR string")
         elif major == 4:
-            stack.append(-1 if arg is None else arg)
+            stack.append(["iarr", 0] if arg is None else ["def", arg])
         elif major == 5:
-            stack.append(-1 if arg is None else 2 * arg)
+            stack.append(["imap", 0] if arg is None else ["def", 2 * arg])
         elif major == 6:
-            stack.append(1)
+            stack.append(["def", 1])
         # majors 0, 1 and 7 carry nothing past their head
     return pos
 
 
 def _frame_start(buf):
-    """Where boring's index frame starts in `buf`, or None. See above."""
+    """Where boring's index frame starts in `buf`, or None: the candidate
+    described above. Raises `ValueError` if the candidate is malformed."""
     n = len(buf)
     if n < 9 or buf[n - 9] != 0x48:
         return None
@@ -288,10 +315,19 @@ def _frame_start(buf):
         return None
     if buf[p:p + k] != _FRAME_PREFIX or buf[p + k] not in _FRAME_PAYLOAD_HEADS:
         return None
-    try:
-        return p if _item_end(buf, p) == n else None
-    except ValueError:
-        return None
+    return p if _item_end(buf, p) == n else None
+
+
+def _is_index_frame(v, start):
+    """The fallback: `v`, decoded from the last item at `start`, is a frame."""
+    if not (isinstance(v, Record) and v.type_name == "boring/index"):
+        return False
+    payload = v.fields
+    if not (isinstance(payload, list) and 6 <= len(payload) <= 15):
+        return False
+    ptr = payload[-1]
+    return (isinstance(ptr, bytes) and len(ptr) == 8
+            and int.from_bytes(ptr, "big") == start)
 
 
 def iter_loads(data):
@@ -299,15 +335,17 @@ def iter_loads(data):
     trailing index frame, if any, consumed rather than yielded. Each item is
     decoded on its own, so its stringref namespace is its own."""
     buf = bytes(data)
-    end = _frame_start(buf)
-    if end is None:
-        end = len(buf)
+    n = len(buf)
+    frame_at = _frame_start(buf)
     pos = 0
-    while pos < end:
+    while pos < n:
+        if pos == frame_at:
+            return
         nxt = _item_end(buf, pos)
-        if nxt > end:
-            raise ValueError("a CBOR item runs into the index frame")
-        yield loads(buf[pos:nxt])
+        v = loads(buf[pos:nxt])
+        if nxt == n and _is_index_frame(v, pos):
+            return
+        yield v
         pos = nxt
 
 
