@@ -92,8 +92,18 @@
 
 (def text-encoder (js/TextEncoder.))
 
+(defn- reads-back?
+  "Whether the printed text of a keyword or symbol reads back as it: a reader
+  splits tag 39's text at the FIRST slash. MIRRORS `Writer.readsBack`."
+  [x]
+  (let [ns (namespace x) nm (name x)]
+    (if (some? ns)
+      (and (neg? (.indexOf ns "/")) (not (and (== 0 (.-length ns)) (== 0 (.-length nm)))))
+      (or (neg? (.indexOf nm "/")) (= "/" nm)))))
+
 (defn- ident-string
-  "The wire form of a keyword or symbol, memoised PER MESSAGE.
+  "The wire form of a keyword or symbol, memoised PER MESSAGE, or `false` for a
+  keyword whose text does not read back.
 
   Two earlier shapes were wrong. A module-global cache leaked process-wide —
   2000 decode/re-encode round trips of the same 3-keyword map grew it to 6003
@@ -116,7 +126,9 @@
       hit
       ;; `keyword?` narrows k for the compiler; the symbol branch has to be
       ;; hinted by hand or it emits an :infer-warning downstream.
-      (let [s (if (keyword? k) (str ":" (.-fqn k)) (.-str ^cljs.core/Symbol k))]
+      (let [s (if (keyword? k)
+                (and (reads-back? k) (str ":" (.-fqn k)))
+                (.-str ^cljs.core/Symbol k))]
         (.set m k s)
         s))))
 
@@ -882,15 +894,6 @@
         (try (write-value!* w x)
              (finally (set! (.-depth w) outer)))))))
 
-(defn- reads-back?
-  "Whether the printed text of a keyword or symbol reads back as it: a reader
-  splits tag 39's text at the FIRST slash. MIRRORS `Writer.readsBack`."
-  [x]
-  (let [ns (namespace x) nm (name x)]
-    (if (some? ns)
-      (and (neg? (.indexOf ns "/")) (not (and (== 0 (.-length ns)) (== 0 (.-length nm)))))
-      (or (neg? (.indexOf nm "/")) (= "/" nm)))))
-
 (defn- write-ident-frame! [^Writer w marker x]
   (frame! w marker 3)
   (head! w ARRAY 2)
@@ -915,8 +918,8 @@
       (if (.-preserveWidth w) (write-f64! w x) (write-shortest-float! w x)))
 
     (string? x) (write-string! w x)
-    (keyword? x) (if (reads-back? x)
-                   (write-ident! w (ident-string w x))
+    (keyword? x) (if-let [s (ident-string w x)]
+                   (write-ident! w s)
                    (write-ident-frame! w "clojure/keyword" x))
     (boolean? x) (write-bool! w x)
     (symbol? x)

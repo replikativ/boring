@@ -1078,6 +1078,7 @@ public final class Writer {
 
     // ---- per-namespace symbol table: open addressing, identity-keyed --------
     private Object[] srKeys;
+    private clojure.lang.Keyword[] plainKeywords;   // see readsBack; kept by reset
     private int[] srVals;
     private int srMask;
     private int srCount;
@@ -1243,6 +1244,7 @@ public final class Writer {
         // still be holding them.
         srOffs = null;
         srUsed = null;
+        plainKeywords = null;
         idxReset();
         // RELEASED, not reallocated to the default size. `trim()` exists to
         // give memory back, and the arrays are lazy now, so dropping them
@@ -3283,6 +3285,22 @@ public final class Writer {
         return name.indexOf('/') < 0 || name.equals("/");
     }
 
+    /**
+     * The same for a keyword, remembering those that did, two to a hash. A
+     * keyword is one object however often it occurs, and most occurrences are a
+     * two-byte reference: looking for a slash again for each of them took half
+     * as long as writing it.
+     */
+    private boolean readsBack(clojure.lang.Keyword k) {
+        if (plainKeywords == null) plainKeywords = new clojure.lang.Keyword[1024];
+        int slot = k.hasheq() & 1022;
+        if (plainKeywords[slot] == k || plainKeywords[slot + 1] == k) return true;
+        if (!readsBack(k.sym)) return false;
+        plainKeywords[slot + 1] = plainKeywords[slot];
+        plainKeywords[slot] = k;
+        return true;
+    }
+
     /** An identifier tag 39 cannot hold, as its two parts. See readsBack. */
     private void writeIdentFrame(String marker, clojure.lang.Symbol s) {
         frame(marker, 3);
@@ -3398,7 +3416,7 @@ public final class Writer {
         if (c == String.class)  { writeString((String) x); return; }
         if (c == clojure.lang.Keyword.class) {
             clojure.lang.Keyword k = (clojure.lang.Keyword) x;
-            if (readsBack(k.sym)) writeIdent(k.toString());   // ":ns/name"; Keyword caches this
+            if (readsBack(k)) writeIdent(k.toString());   // ":ns/name"; Keyword caches this
             else writeIdentFrame(NAME_KEYWORD, k.sym);
             return;
         }

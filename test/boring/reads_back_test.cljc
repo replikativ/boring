@@ -36,6 +36,12 @@
   (doseq [k identifiers
           :let [back (boring/decode (boring/encode k))]]
     (is (= [(namespace k) (name k)] [(namespace back) (name back)])))
+  (testing "among more than the writer remembers, and strings that print the same"
+    (let [ks (concat identifiers (for [i (range 1500)] (keyword (str "n" (mod i 7)) (str "k" i))))
+          v (vec (concat ks (map str ks) ks (reverse ks)))]
+      (dotimes [_ 2]
+        (is (= (map (juxt type namespace name) (remove string? v))
+               (map (juxt type namespace name) (remove string? (boring/decode (boring/encode v)))))))))
   ;; ClojureScript calls two that print the same equal.
   #?(:cljs nil
      :default (let [v {(keyword "a/b" "c") 1 (keyword "a" "b/c") 2}]
