@@ -147,6 +147,7 @@ would lose:
 | `clojure/seq` | Array — a list, lazy seq, cons or range |
 | `clojure/with-meta` | `[metadata, value]` |
 | `clojure/char` | One-character string |
+| `clojure/keyword`, `clojure/symbol` | `[namespace, name]`, for an identifier tag 39 cannot hold |
 | `java/period` | Canonical ISO-8601 period |
 | `clojure/ex-info`, `java/throwable` | Error data, as above |
 
@@ -212,8 +213,9 @@ following limits:
 - Tag 40's typed-array payload support follows the platform's native
   typed-array support.
 - Regex syntax differs between Java and JavaScript. A source accepted by one
-  may fail on the other. Tag 35 carries source only, so separately supplied
-  flags are not retained.
+  may fail on the other. Tag 35 carries source only. The JVM refuses a pattern
+  compiled with flags that its source does not set; write them into the
+  source, as in `(?i)abc`. ClojureScript drops the flags of a `js/RegExp`.
 - `java.sql.Date` uses tag 1004 and decodes to `LocalDate` by default.
   `{:date-type :sql-date}` restores the legacy class, but cannot restore
   time-of-day information absent from that tag.
@@ -221,6 +223,29 @@ following limits:
 These are reasons to test your actual cross-platform values. The conformance
 suite is not a guarantee that every accepted CBOR document has identical
 behaviour on both hosts.
+
+### What `encode` accepts, `decode` returns
+
+A value that would come back changed, or not at all, is refused when it is
+written, or has a form of its own:
+
+- **Identifiers with a slash in the namespace.** Tag 39 holds the printed text,
+  and a reader splits it at the first slash: `(keyword "http://a.org" "b")`
+  would come back with the namespace `http:`. Such a keyword or symbol is
+  written as `27(["clojure/keyword", [namespace, name]])`, or
+  `clojure/symbol`. All others are tag 39.
+- **Nesting.** `:max-depth` counts the same levels on both sides. A seq, a
+  record, a sorted collection or a value with metadata takes several, so the
+  default of 1024 allows about 340 nested lists.
+- **Two elements that are one on the wire.** A set or the keys of a map holding
+  two arrays with the same content, or a vector and a Java list with the same
+  elements, is `:boring/duplicate-set-element` or `:boring/duplicate-map-key`.
+- **Order that is code.** A sorted collection with its own comparator is
+  refused, Java's and those of other libraries included. Register a handler for
+  such a type.
+
+What a type does not keep, such as the nanoseconds of an `Instant` read as a
+`Date`, is in the lists above.
 
 ### Symbols whose text starts with `:`
 

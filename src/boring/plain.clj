@@ -179,12 +179,31 @@
   (head! out 2 (alength bs))
   (.write out bs 0 (alength bs)))
 
+(defn- nest!
+  "`Writer.nest`: count `n` levels of nesting for the value being written.
+  `emit!` counts one per value and restores the count after it; a value
+  written as more than one tag or container adds the others."
+  [n]
+  (when (> (vswap! *depth* + n) *max-depth*)
+    (throw (ex-info (str "boring: value nested deeper than maxDepth (" *max-depth* ")")
+                    {:type :boring/max-depth-exceeded :max-depth *max-depth*}))))
+
+(defn- tagged-text!
+  "A tag on a string, which can be a reference, a tag of its own."
+  [out tag s]
+  (nest! 1)
+  (head! out 6 tag)
+  (text! out s))
+
 (defn- frame-head!
-  "Tag 27 and its two-element array, then the reserved name."
-  [out name]
+  "Tag 27 `[name <argument>]`, and the `levels` it adds with what the caller
+  writes in place as the argument."
+  [out name levels]
+  (nest! 2)                    ; the pair, and the name, which can be a reference
   (head! out 6 27)
   (head! out 4 2)
-  (text! out name))
+  (text! out name)
+  (nest! (- levels 2)))
 
 ;; ## Floats
 
@@ -372,26 +391,36 @@
                   (.write out b 0 (alength b))
                   (let [end (.size out)] (emit! out (val e)) end)))))
 
-(defn- check-byte-keys! [m]
-  ;; Host arrays compare by identity. CBOR map keys compare by content.
-  (reduce (fn [seen k]
-            (if (bytes? k)
-              (let [c (vec k)]
-                (when (contains? seen c)
-                  (throw (err "duplicate-map-key"
-                              (str "boring: two map keys are byte strings with the same content,"
-                                   " which is ONE key in CBOR (RFC 8949 5.6). This map cannot"
-                                   " be encoded without producing a duplicate key."))))
-                (conj seen c))
-              seen))
-          #{} (keys m)))
+(defn- same-on-the-wire?
+  "Whether Clojure tells `x` from another value that decodes the same."
+  [x]
+  (and (some? x)
+       (or (.isArray (class x))
+           (and (instance? java.util.Collection x) (not (coll? x))))))
+
+(declare duplicate)
+
+(defn- check-distinct!
+  "`Writer.checkMapKeys`, for sets as well: refuse two of `xs` that are one
+  on the wire, which the reader refuses."
+  [xs type message]
+  (when (and (some same-on-the-wire? xs)
+             (duplicate (map #(cond (not (same-on-the-wire? %)) %
+                                    (instance? java.util.Set %) (set %)
+                                    (instance? java.util.Collection %) (vec %)
+                                    :else %)
+                             xs)))
+    (throw (err type message))))
 
 (defn- map-value!
   "`writeMapValue`: a map, sorted when canonical."
   [out m]
   (if *sorted?*
     (map-canonical! out m)
-    (do (check-byte-keys! m)
+    (do (check-distinct! (keys m) "duplicate-map-key"
+                         (str "boring: two keys of this map have the same content, which is ONE key in"
+                              " CBOR (RFC 8949 5.6). This map cannot be encoded without producing a"
+                              " duplicate key."))
         (container! out 5 (count m) (seq m) map-entry!))))
 
 (defn- record-fields!
@@ -410,18 +439,20 @@
         (doseq [[^bytes b items] entries]
           (when *items* (vswap! *items* + items))
           (.write ^ByteArrayOutputStream out b 0 (alength b))))
-      (do (head! out 6 258)
+      (do (check-distinct! s "duplicate-set-element"
+                           (str "boring: two elements of this set are ONE element in CBOR, so it cannot"
+                                " be encoded without producing a duplicate."))
+          (head! out 6 258)
           (array! out (count s) s)))))
 
 (defn- record-frame!
   "Tag 27 `[name fields]`; a field map is written without its metadata."
   [out name fields]
-  (head! out 6 27)
-  (head! out 4 2)
-  (text! out name)
-  (if (or (map? fields) (instance? java.util.Map fields))
-    (record-fields! out fields)
-    (emit! out fields)))
+  (let [in-place? (or (map? fields) (instance? java.util.Map fields))]
+    (frame-head! out name (if in-place? 2 1))
+    (if in-place?
+      (record-fields! out fields)
+      (emit! out fields))))
 
 ;; ## Shapes (tag 39649)
 
@@ -475,6 +506,7 @@
 
 (defn- shaped-array! [out rows ks]
   (let [ks (vec ks) nk (count ks)]
+    (nest! 3)
     (head! out 6 39649)
     (container! out 4 2 [:keys :rows]
                 (fn [out part]
@@ -496,8 +528,7 @@
 
 (defn- instant! [out ^Instant t]
   (let [s (rfc3339 (str t) 0)]
-    (head! out 6 0)
-    (text! out s)))
+    (tagged-text! out 0 s)))
 
 ;; ## Typed arrays
 
@@ -532,6 +563,7 @@
       (let [[tag width put!] (element-writers kind)
             bb (.order (ByteBuffer/allocate (* width n cols)) ByteOrder/LITTLE_ENDIAN)]
         (doseq [r rows i (range cols)] (put! bb (aget r i)))
+        (nest! 2)
         (head! out 6 40)
         (head! out 4 2)
         (head! out 4 2)
@@ -597,7 +629,7 @@
 
 (defn- throwable! [out ^Throwable t]
   (let [ex-info? (instance? clojure.lang.ExceptionInfo t)]
-    (frame-head! out (if ex-info? "clojure/ex-info" "java/throwable"))
+    (frame-head! out (if ex-info? "clojure/ex-info" "java/throwable") 3)
     (head! out 4 3)
     (if ex-info?
       (do (text! out (or (.getMessage t) ""))
@@ -609,7 +641,7 @@
 
 (defn- list! [out v]
   (when (and *seqs* (seq? v))
-    (frame-head! out "clojure/seq"))
+    (frame-head! out "clojure/seq" 2))
   (if-let [ks (when (and *shapes?* (not *sorted?*)) (union-shape v))]
     (shaped-array! out (vec v) ks)
     (array! out (count v) v)))
@@ -633,6 +665,31 @@
             " Clojure or EDN either; use a keyword or a string.")
        :class "clojure.lang.Symbol"))
 
+(defn- reads-back?
+  "`Writer.readsBack`: whether the printed text of a keyword or symbol reads
+  back as it, split at the first slash."
+  [x]
+  (let [ns (namespace x) nm (name x)]
+    (if ns
+      (and (neg? (.indexOf ^String ns "/")) (not (and (= "" ns) (= "" nm))))
+      (or (neg? (.indexOf ^String nm "/")) (= "/" nm)))))
+
+(defn- ident-frame! [out marker x]
+  (frame-head! out marker 3)
+  (head! out 4 2)
+  (if-let [ns (namespace x)] (text! out ns) (u8! out 0xf6))
+  (text! out (name x)))
+
+(defn- require-flags-from-source!
+  "`Writer.requireFlagsFromSource`: tag 35 carries a pattern's source alone."
+  [^java.util.regex.Pattern p]
+  (when-not (or (zero? (.flags p))
+                (= (.flags p) (try (.flags (re-pattern (.pattern p))) (catch Exception _ -1))))
+    (throw (err "unsupported-type"
+                (str "boring: cannot encode a pattern compiled with flags -- tag 35 carries"
+                     " the source alone. Write them into the source, as in (?i)abc.")
+                :class "java.util.regex.Pattern"))))
+
 (defn- emit-body!
   "`writeValueInner`: one value, in the JVM's dispatch order."
   [^ByteArrayOutputStream out v]
@@ -641,14 +698,18 @@
       (nil? v) (u8! out 0xf6)
       (long-sized? v) (int! out v)
       (string? v) (text! out v)
-      (keyword? v) (do (head! out 6 39) (text! out (str v)))
+      (keyword? v) (if (reads-back? v)
+                     (do (head! out 6 39) (text! out (str v)))
+                     (ident-frame! out "clojure/keyword" v))
       (instance? Double v) (double! out v)
       (boolean? v) (u8! out (if v 0xf5 0xf4))
       (instance? Float v) (float! out v)
       (symbol? v) (let [s (str v)]
                     (when (and (pos? (count s)) (= \: (.charAt s 0)))
                       (throw (colon-symbol s)))
-                    (head! out 6 39) (text! out s))
+                    (if (reads-back? v)
+                      (do (head! out 6 39) (text! out s))
+                      (ident-frame! out "clojure/symbol" v)))
       (= c byte-array-class) (bytes! out v)
       :else
       (if-let [{:keys [tag writer]} (get-in *registry* [:writers c])]
@@ -657,13 +718,15 @@
         (cond
           (integer? v) (big-integer! out v)
           (decimal? v) (let [m (.unscaledValue ^BigDecimal v)]
+                         (nest! 2)
                          (head! out 6 4)
                          (head! out 4 2)
-                         (int! out (- (.scale ^BigDecimal v)))
+                         (int! out (- (long (.scale ^BigDecimal v))))
                          (cond (< (bit-length m) 63) (int! out m)
                                (neg? m) (bignum-tagged! out 3 (-' -1 m))
                                :else (bignum-tagged! out 2 m)))
-          (ratio? v) (do (head! out 6 30)
+          (ratio? v) (do (nest! 2)
+                         (head! out 6 30)
                          (head! out 4 2)
                          (compact-integer! out (numerator v))
                          (compact-integer! out (denominator v)))
@@ -680,9 +743,10 @@
           (instance? Instant v) (instant! out v)
           (instance? java.sql.Date v)
           (let [s (rfc3339 (str (.toLocalDate ^java.sql.Date v)) 1004)]
-            (head! out 6 1004) (text! out s))
+            (tagged-text! out 1004 s))
           (instance? Date v) (instant! out (Instant/ofEpochMilli (.getTime ^Date v)))
           (instance? Duration v) (let [nanos (.getNano ^Duration v)]
+                                   (nest! 1)
                                    (head! out 6 1002)
                                    (head! out 5 (if (zero? nanos) 1 2))
                                    (int! out 1)
@@ -691,39 +755,41 @@
                                      (int! out -9)
                                      (int! out nanos)))
           (instance? LocalDate v) (let [s (rfc3339 (str v) 1004)]
-                                    (head! out 6 1004) (text! out s))
-          (instance? java.net.URI v) (do (head! out 6 32) (text! out (str v)))
-          (instance? java.util.regex.Pattern v) (do (head! out 6 35) (text! out (str v)))
-          (char? v) (do (frame-head! out "clojure/char") (text! out (str v)))
+                                    (tagged-text! out 1004 s))
+          (instance? java.net.URI v) (tagged-text! out 32 (str v))
+          (instance? java.util.regex.Pattern v) (do (require-flags-from-source! v) (tagged-text! out 35 (str v)))
+          (char? v) (do (frame-head! out "clojure/char" 2) (text! out (str v)))
           (instance? Throwable v) (throwable! out v)
-          (= c boolean-array-class) (do (frame-head! out "java/boolean-array")
+          (= c boolean-array-class) (do (frame-head! out "java/boolean-array" 2)
                                         (head! out 4 (alength ^booleans v))
                                         (doseq [b v] (u8! out (if b 0xf5 0xf4))))
-          (= c char-array-class) (do (frame-head! out "java/char-array")
+          (= c char-array-class) (do (frame-head! out "java/char-array" 2)
                                      (text! out (String. ^chars v)))
-          (= c string-array-class) (do (frame-head! out "java/string-array")
+          (= c string-array-class) (do (frame-head! out "java/string-array" 3)
                                        (head! out 4 (alength ^objects v))
                                        (doseq [s v] (if (nil? s) (u8! out 0xf6) (text! out s))))
-          (= c object-array-class) (do (frame-head! out "java/object-array")
+          (= c object-array-class) (do (frame-head! out "java/object-array" 2)
                                        (head! out 4 (alength ^objects v))
                                        (doseq [x v] (emit! out x)))
-          (instance? Period v) (do (frame-head! out "java/period") (text! out (str v)))
+          (instance? Period v) (do (frame-head! out "java/period" 2) (text! out (str v)))
           (instance? clojure.lang.PersistentTreeMap v)
           (do (require-default-comparator! v "sorted-map")
-              (frame-head! out "clojure/sorted-map")
+              (frame-head! out "clojure/sorted-map" 2)
               (map-value! out v))
           (instance? clojure.lang.PersistentTreeSet v)
           (do (require-default-comparator! v "sorted-set")
-              (frame-head! out "clojure/sorted-set")
+              (frame-head! out "clojure/sorted-set" 2)
               (array! out (count v) v))
           (instance? clojure.lang.PersistentQueue v)
-          (do (frame-head! out "clojure/queue")
+          (do (frame-head! out "clojure/queue" 2)
               (array! out (count v) v))
           (data/simple-value? v) (simple! out (long (:n v)))
           (data/tagged-value? v) (do (tag-number! out (:tag v)) (emit! out (:value v)))
           (tagged-literal? v) (record-frame! out (str (:tag v)) (:form v))
           (data/unknown-record? v) (record-frame! out (data/record-type v) (data/record-fields v))
           (record? v) (record-frame! out (record-name v) v)
+          (sorted? v) (do (require-default-comparator! v "sorted collection")
+                          (if (map? v) (map-value! out v) (set-value! out v)))
           (or (map? v) (instance? java.util.Map v)) (map-value! out v)
           (or (set? v) (instance? java.util.Set v)) (set-value! out v)
           (or (sequential? v) (instance? java.util.List v)) (list! out v)
@@ -731,20 +797,21 @@
           :else (fallback! out v))))))
 
 (defn- emit-checked! [out v]
-  (when (> (vswap! *depth* inc) *max-depth*)
-    (throw (ex-info (str "boring: value nested deeper than maxDepth (" *max-depth* ")")
-                    {:type :boring/max-depth-exceeded :max-depth *max-depth*})))
-  (emit-body! out v)
-  (vswap! *depth* dec))
+  (let [outer @*depth*]
+    (nest! 1)
+    (emit-body! out v)
+    (vreset! *depth* outer)))
 
 (defn- emit!
   "`writeValue`: metadata wraps the value it belongs to without nesting it."
   [out v]
   (if-let [m (when *incl-metadata?* (not-empty (meta v)))]
-    (do (frame-head! out "clojure/with-meta")
-        (head! out 4 2)
-        (emit! out m)
-        (emit-checked! out v))
+    (let [outer @*depth*]
+      (frame-head! out "clojure/with-meta" 3)
+      (head! out 4 2)
+      (emit! out m)
+      (emit-checked! out v)
+      (vreset! *depth* outer))
     (emit-checked! out v)))
 
 (defn- write-root
@@ -754,6 +821,7 @@
     (binding [*depth* (volatile! 0) *in-fallback* (volatile! false)]
       (if refs?
         (do (head! out 6 256)
+            (nest! 1)
             (binding [*symbols* (volatile! {:table {} :used #{} :next-index 0})] (emit! out v)))
         (emit! out v)))
     (.toByteArray out)))
@@ -864,6 +932,13 @@
                   #{} xs)]
     (when (vector? r) r)))
 
+(defn- all-kept
+  "`kept`, refused when `check?` and it holds fewer entries than `from`."
+  [kept from check? type message]
+  (when (and check? (not= (count kept) (count from)))
+    (throw (err type message)))
+  kept)
+
 (defn- build-map [kvs check?]
   (let [ks (take-nth 2 kvs)]
     (when check?
@@ -925,7 +1000,7 @@
   #{"clojure/sorted-map" "clojure/sorted-set" "clojure/with-meta" "clojure/char"
     "clojure/ex-info" "clojure/queue" "clojure/seq" "java/throwable"
     "java/boolean-array" "java/char-array" "java/string-array"
-    "java/object-array" "java/period"})
+    "java/object-array" "java/period" "clojure/keyword" "clojure/symbol"})
 
 (defn- record-constructor
   "`map->Name` for a wire name `ns/Name` whose namespace is loaded, as the
@@ -1064,7 +1139,15 @@
                                                 (bit-shift-right h 5)))))
                 (arg (bit-and h 31))))
             (intern-ident [^String s]
-              (if (and (pos? (count s)) (= \: (.charAt s 0))) (keyword (subs s 1)) (symbol s)))
+              (let [kw? (and (pos? (count s)) (= \: (.charAt s 0)))
+                    start (if kw? 1 0)
+                    ;; Split at the first slash: Jolt's one-argument `symbol`
+                    ;; does not take an empty namespace.
+                    i (.indexOf s "/")
+                    [ns nm] (if (or (neg? i) (= (count s) (inc start)))
+                              [nil (subs s start)]
+                              [(subs s start i) (subs s (inc i))])]
+                ((if kw? keyword symbol) ns nm)))
             (ident-at [idx]
               (let [s (nth @refs idx)]
                 (when-not (string? s)
@@ -1446,13 +1529,17 @@
                 "clojure/sorted-map"
                 (do (when-not (map? argument)
                       (throw (err "bad-tag-content" "boring: clojure/sorted-map must wrap a map")))
-                    (try (reduce-kv assoc (sorted-map) argument)
+                    (try (all-kept (reduce-kv assoc (sorted-map) argument) argument check-dups?
+                                   "duplicate-map-key" "boring: clojure/sorted-map has a duplicate key")
+                         (catch clojure.lang.ExceptionInfo e (throw e))
                          (catch Exception e
                            (throw (err "bad-tag-content" (str "boring: clojure/sorted-map keys are not mutually"
                                                               " comparable (" (ex-message e) ")"))))))
                 "clojure/sorted-set"
                 (let [c (seqable-content argument "clojure/sorted-set")]
-                  (try (apply sorted-set c)
+                  (try (all-kept (apply sorted-set c) c check-dups?
+                                 "duplicate-set-element" "boring: clojure/sorted-set has a duplicate element")
+                       (catch clojure.lang.ExceptionInfo e (throw e))
                        (catch Exception e
                          (throw (err "bad-tag-content" (str "boring: clojure/sorted-set elements are not mutually"
                                                             " comparable (" (ex-message e) ")"))))))
@@ -1463,6 +1550,10 @@
                   (when-not (instance? clojure.lang.IObj v)
                     (throw (err "bad-tag-content" "boring: clojure/with-meta value cannot carry metadata")))
                   (with-meta v m))
+                ("clojure/keyword" "clojure/symbol")
+                (let [[ns nm] (list-content argument 27 2)]
+                  ((if (= name "clojure/keyword") keyword symbol)
+                   (when (some? ns) (string-content ns 27)) (string-content nm 27)))
                 "clojure/char"
                 (let [^String s (string-content argument 27)]
                   (when-not (= 1 (.codePointCount s 0 (.length s)))
@@ -1617,7 +1708,7 @@
                     4 (let [[e m] (list-content (read) 4 2)
                             e (integer-content e 4)
                             m (integer-content m 4)]
-                        (when (> (bit-length e) 31)
+                        (when (> (bit-length (-' e)) 31)   ; the scale, an int
                           (throw (content-error 4 (str "boring: tag 4 exponent out of range: " e))))
                         ;; The string constructor: Jolt's (BigInteger, int)
                         ;; constructor drops the scale.
@@ -1657,7 +1748,7 @@
         nodes (volatile! {:min minimum :stride stride :candidates []})
         symbols (when refs? (volatile! {:table {} :used #{} :next-index 0}))]
     (binding [*depth* (volatile! 0) *in-fallback* (volatile! false)]
-      (when refs? (head! out 6 256))
+      (when refs? (head! out 6 256) (nest! 1))
       (binding [*nodes* nodes *items* (volatile! 0) *symbols* symbols] (emit! out v))
       (let [body (.toByteArray out)
             end (alength body)

@@ -245,8 +245,10 @@
           [;; The JVM range-checks a decimal-fraction exponent against the
            ;; 32-bit scale a BigDecimal can carry; ClojureScript did not, and
            ;; produced a Decimal no JVM peer can construct.
-           ["c4821a8000000001" :boring/bad-tag-content
-            "tag 4 with exponent 2^31"]
+           ["c4821a8000000101" :boring/bad-tag-content
+            "tag 4 with an exponent past 2^31"]
+           ["c4821a8000000001" :ok
+            "tag 4 with exponent 2^31, which is the scale Integer/MIN_VALUE"]
            ["c48221 1896"      :ok
             "tag 4 with an ordinary exponent still decodes"]
 

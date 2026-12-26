@@ -1776,6 +1776,8 @@ public final class Reader {
             case "clojure/sorted-set":
             case "clojure/with-meta":
             case "clojure/char":
+            case "clojure/keyword":
+            case "clojure/symbol":
             case "clojure/ex-info":
             case "clojure/queue":
             case "clojure/seq":
@@ -2354,6 +2356,25 @@ public final class Reader {
             if (!seen.add(new KeyProbe(k)))
                 throw Err.of(errType, "boring: duplicate " + what + ": " + k, "key", k);
         }
+    }
+
+    /** Whether `checkDistinct` will accept `xs` once they are read back. A Java
+     *  collection is compared as the Clojure one it decodes to. */
+    static boolean distinct(java.util.Collection<?> xs) {
+        java.util.HashSet<KeyProbe> seen = new java.util.HashSet<>(Math.max(4, xs.size() * 2));
+        for (Object x : xs) if (!seen.add(new KeyProbe(asRead(x)))) return false;
+        return true;
+    }
+
+    private static Object asRead(Object x) {
+        if (x instanceof clojure.lang.IPersistentCollection) return x;
+        if (x instanceof java.util.List)
+            return clojure.lang.PersistentVector.create((java.util.List) x);
+        if (x instanceof java.util.Set)
+            return clojure.lang.PersistentHashSet.create(clojure.lang.RT.seq(x));
+        if (x instanceof java.util.Map)
+            return clojure.lang.PersistentHashMap.create((java.util.Map) x);
+        return x;
     }
 
     /**
@@ -3312,6 +3333,10 @@ public final class Reader {
                                     java.util.Map.Entry e2 = (java.util.Map.Entry) o;
                                     m2 = ((clojure.lang.Associative) m2).assoc(e2.getKey(), e2.getValue());
                                 }
+                                if (checkDuplicateKeys
+                                        && ((clojure.lang.Counted) m2).count() != ((java.util.Map) argument).size())
+                                    throw Err.of("duplicate-map-key",
+                                        "boring: clojure/sorted-map has a duplicate key");
                             } catch (ClassCastException e) {
                                 throw Err.of("bad-tag-content",
                                     "boring: clojure/sorted-map keys are not mutually"
@@ -3322,8 +3347,13 @@ public final class Reader {
                         case "clojure/sorted-set":
                             // Same hazard, same one-byte reach: see sorted-map.
                             try {
-                                return clojure.lang.PersistentTreeSet.create(
-                                    clojure.lang.RT.seq(seqableContent(argument, "clojure/sorted-set")));
+                                clojure.lang.ISeq es =
+                                    clojure.lang.RT.seq(seqableContent(argument, "clojure/sorted-set"));
+                                clojure.lang.PersistentTreeSet ts = clojure.lang.PersistentTreeSet.create(es);
+                                if (checkDuplicateKeys && ts.count() != clojure.lang.RT.count(es))
+                                    throw Err.of("duplicate-set-element",
+                                        "boring: clojure/sorted-set has a duplicate element");
+                                return ts;
                             } catch (ClassCastException e) {
                                 throw Err.of("bad-tag-content",
                                     "boring: clojure/sorted-set elements are not mutually"
@@ -3341,6 +3371,10 @@ public final class Reader {
                             return ((clojure.lang.IObj) v2)
                                 .withMeta((clojure.lang.IPersistentMap) m);
                         }
+                        case "clojure/keyword":
+                            return Keyword.intern(identContent(argument));
+                        case "clojure/symbol":
+                            return identContent(argument);
                         case "clojure/char": {
                             String cs = stringContent(argument, 27);
                             if (cs.codePointCount(0, cs.length()) != 1)
@@ -3946,12 +3980,13 @@ public final class Reader {
             case 4: {                                        // decimal fraction
                 java.util.List l = listContent(read(), 4, 2);
                 java.math.BigInteger expBi = integerContent(l.get(0), 4);
-                if (expBi.bitLength() > 31)
+                // The scale is its negation, so the range is that of an int, negated.
+                java.math.BigInteger scale = expBi.negate();
+                if (scale.bitLength() > 31)
                     throw Err.of("bad-tag-content",
                         "boring: tag 4 exponent out of range: " + expBi, "tag", 4L);
-                int exp = expBi.intValue();
                 java.math.BigInteger mant = integerContent(l.get(1), 4);
-                return new java.math.BigDecimal(mant, -exp);
+                return new java.math.BigDecimal(mant, scale.intValue());
             }
             default: return unknownTag(tag);
         }
@@ -4070,6 +4105,13 @@ public final class Reader {
      *  beyond the String the interning itself needs. */
     private Object internIdentDirect(long start, int n) {
         return internIdent(stringAt(start, n, StandardCharsets.UTF_8));
+    }
+
+    /** The two parts of an identifier whose text tag 39 cannot hold. */
+    private static Symbol identContent(Object argument) {
+        java.util.List l = listContent(argument, 27, 2);
+        return Symbol.intern(l.get(0) == null ? null : stringContent(l.get(0), 27),
+                             stringContent(l.get(1), 27));
     }
 
     private static Object internIdent(String s) {

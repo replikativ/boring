@@ -73,6 +73,7 @@ CBOR has no tag for, under names carrying the same **slash**:
 | `clojure/seq` | an array | a list or lazy seq is a CBOR array; unmarked it returns a vector. Written by the default profile, not by `:interop` |
 | `clojure/with-meta` | `[meta, value]` | Clojure metadata, which has nowhere else to go |
 | `clojure/char` | a 1-character string | `(= \a "a")` is **false** in Clojure |
+| `clojure/keyword`, `clojure/symbol` | `[namespace, name]`, both text, the namespace or null | an identifier whose text would split elsewhere, as `(keyword "http://a.org" "b")`; all others are tag 39 |
 | `java/period` | an ISO-8601 string, e.g. `"P1Y1M1D"` | a *date* amount; RFC 9581's tag 1002 carries *seconds* |
 | `boring/index` | `[stride, containers, counts, slots, sorted, (stringrefs,) data-end]` — **six or seven elements** | a file's offset index. Pure metadata — **ignoring it is always correct** |
 
