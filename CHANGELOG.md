@@ -9,6 +9,14 @@ here.
 
 ## Unreleased
 
+### Added
+
+- **`boring.verify/verify!`** checks right after `encode` that the bytes hold
+  the value, for a writer that keeps the only copy. It decodes them without the
+  read handlers and compares the result with the value; a custom type is
+  compared by what its write handler makes of it. Throws
+  `:boring/verification-failed`.
+
 ### Changed
 
 - **A `java.time.Instant` comes back as one.** It was written as tag 0, like a

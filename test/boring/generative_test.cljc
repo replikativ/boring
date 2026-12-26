@@ -15,6 +15,7 @@
             [boring.core :as boring]
             [boring.conformance :as c]
             [boring.data :as data]
+            [boring.verify :as verify]
             ;; Navigation is JVM-only: Jolt has the codec, not boring.nav.
             #?@(:jolt [[boring.plain :as plain]] :clj [[boring.nav]])))
 
@@ -134,6 +135,11 @@
 (defspec round-trip-preserves-value 300
   (prop/for-all [v gen-value]
                 (c/equiv? v (boring/decode (boring/encode v)))))
+
+(defspec verification-passes-what-is-right 500
+  (prop/for-all [v (gen/one-of [gen-value gen-tagged-nested])
+                 opts (gen/elements [nil {:shapes true} {:profile :archival} {:profile :interop} {:profile :canonical}])]
+                (some? (verify/verify! (boring/encode v opts) v opts))))
 
 (defspec round-trip-preserves-value-without-stringref 200
   (prop/for-all [v gen-value]
