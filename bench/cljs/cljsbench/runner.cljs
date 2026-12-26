@@ -9,6 +9,7 @@
             [boring.cljs-writer-opts-test]
             [boring.colon-symbol-test]
             [boring.reads-back-test]
+            [boring.verify-test]
             [boring.conformance-test]
             [boring.generative-test]
             [boring.golden-test]
@@ -48,6 +49,7 @@
                'boring.cljs-writer-opts-test
                'boring.colon-symbol-test
                'boring.reads-back-test
+               'boring.verify-test
                'boring.conformance-test 'boring.generative-test 'boring.golden-test
                'boring.handler-failure-test
                'boring.option-matrix-test 'boring.reserved-tag-test

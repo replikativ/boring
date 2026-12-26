@@ -15,6 +15,7 @@
             [boring.core :as boring]
             [boring.conformance :as c]
             [boring.data :as data]
+            [boring.verify :as verify]
             ;; Navigation is JVM-only: Jolt has the codec, not boring.nav.
             #?@(:jolt [[boring.plain :as plain]] :clj [[boring.nav]])))
 
@@ -46,8 +47,6 @@
 ;; fixtures, which is exactly where subtle codec bugs hide.
 ;;
 ;; Excluded deliberately, with reasons:
-;;   Instant              decodes as Date under the default :instant-type
-;;                        (pinned by boring.fixtures/known-type-collapses)
 ;;   Integer/Short/Byte   widen to Long, so `=` still holds but they add nothing
 
 (def gen-tagged
@@ -55,6 +54,8 @@
    [#?@(:clj
         [(gen/fmap (fn [[a b]] (java.util.UUID. a b))
                    (gen/tuple gen/large-integer gen/large-integer))
+         ;; whole milliseconds: the canonical profiles write tag 0, read as a Date
+         (gen/fmap #(java.time.Instant/ofEpochMilli (long %)) (gen/choose -1e12 1e12))
           ;; java.util.Date has millisecond resolution; keep well inside the
           ;; range where Date.from cannot overflow.
          (gen/fmap #(java.util.Date. (long %)) (gen/choose -1e12 1e12))
@@ -134,6 +135,11 @@
 (defspec round-trip-preserves-value 300
   (prop/for-all [v gen-value]
                 (c/equiv? v (boring/decode (boring/encode v)))))
+
+(defspec verification-passes-what-is-right 500
+  (prop/for-all [v (gen/one-of [gen-value gen-tagged-nested])
+                 opts (gen/elements [nil {:shapes true} {:profile :archival} {:profile :interop} {:profile :canonical}])]
+                (some? (verify/verify! (boring/encode v opts) v opts))))
 
 (defspec round-trip-preserves-value-without-stringref 200
   (prop/for-all [v gen-value]

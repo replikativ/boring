@@ -65,7 +65,7 @@
    #?@(:cljs [(data/decimal 1 2) (js/Int32Array. #js [1])]
        :default [1/3 1.5M 123456789012345678901234567890N \a (long-array [1])
                  (java.net.URI. "http://a.org") (java.time.Duration/ofSeconds 1 5)
-                 (java.time.LocalDate/of 2020 1 1) (java.time.Period/ofDays 1)
+                 (java.time.LocalDate/of 2020 1 1) (java.time.Period/ofDays 1) (java.time.Instant/ofEpochSecond 1 5)
                  (char-array "abc") (into-array String ["abc" "abc"]) (boolean-array [true])])
    #?@(:jolt [] :clj [(into-array [(double-array [1 2])]) (java.sql.Date. 0)])])
 

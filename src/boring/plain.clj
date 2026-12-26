@@ -66,6 +66,7 @@
 
 (def ^:dynamic *registry* nil)
 (def ^:dynamic *seqs* true)
+(def ^:dynamic *instants* true)
 (def ^:dynamic *incl-metadata?* true)
 ;; Canonical: map keys and set elements in the order of their encodings.
 (def ^:dynamic *sorted?* false)
@@ -740,7 +741,12 @@
                       (.putLong buf (.getMostSignificantBits ^UUID v))
                       (.putLong buf (.getLeastSignificantBits ^UUID v))
                       (typed! out 37 (.array buf)))
-          (instance? Instant v) (instant! out v)
+          (instance? Instant v) (if *instants*
+                                  (do (frame-head! out "java/instant" 3)
+                                      (head! out 4 2)
+                                      (int! out (.getEpochSecond ^Instant v))
+                                      (int! out (.getNano ^Instant v)))
+                                  (instant! out v))
           (instance? java.sql.Date v)
           (let [s (rfc3339 (str (.toLocalDate ^java.sql.Date v)) 1004)]
             (tagged-text! out 1004 s))
@@ -836,6 +842,7 @@
   [opts f]
   (binding [*registry* (:registry opts)
             *seqs* (boolean (:seqs opts))
+            *instants* (boolean (:instants opts))
             *incl-metadata?* (boolean (get opts :incl-metadata? true))
             *sorted?* (boolean (:canonical opts))
             *length-first?* (= :rfc7049 (:canonical-order opts))
@@ -1000,7 +1007,7 @@
   #{"clojure/sorted-map" "clojure/sorted-set" "clojure/with-meta" "clojure/char"
     "clojure/ex-info" "clojure/queue" "clojure/seq" "java/throwable"
     "java/boolean-array" "java/char-array" "java/string-array"
-    "java/object-array" "java/period" "clojure/keyword" "clojure/symbol"})
+    "java/object-array" "java/period" "java/instant" "clojure/keyword" "clojure/symbol"})
 
 (defn- record-constructor
   "`map->Name` for a wire name `ns/Name` whose namespace is loaded, as the
@@ -1590,6 +1597,14 @@
                       (throw (content-error 27 "boring: java/string-array element is not a string"))))
                   (into-array String l))
                 "java/object-array" (object-array (list-marker-content argument "java/object-array"))
+                "java/instant"
+                (let [[s n :as l] (list-marker-content argument "java/instant")]
+                  (when-not (and (= 2 (count l)) (int? s) (int? n) (<= 0 n 999999999)
+                                 (<= -31557014167219200 s 31556889864403199))
+                    (throw (content-error 27 "boring: java/instant must wrap [epoch-seconds nanos]")))
+                  (if (fn? instant-type)
+                    (instant-type (+ (* 1000 s) (quot n 1000000)))
+                    (Instant/ofEpochSecond (long s) (long n))))
                 "java/period"
                 (let [s (string-content argument 27)
                       ;; java.time refuses a component past an int; Jolt's

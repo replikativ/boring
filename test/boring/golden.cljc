@@ -181,7 +181,8 @@
       ;; Same tag 1 as "date" above; the opt is what decides which JVM class
       ;; comes back, so the corpus pins both readings of identical bytes.
       ["instant"        (java.time.Instant/ofEpochMilli 1234567890123)
-       {:instant-type :instant}]
+       {:instant-type :instant :instants false}]
+      ["instant-frame"  (java.time.Instant/ofEpochSecond 1234567890 123456789) {}]
       ["uri"            (java.net.URI. "https://clojure.org")  {}]
       ["regex"          #"^a.*z$"                              {}]
       ;; Types RFC 8746 does not cover, and exceptions as data. Frozen because

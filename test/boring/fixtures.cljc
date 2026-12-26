@@ -154,12 +154,7 @@
   went on being wrong (a Character round-trips now) with no test to say so.
   A fixture nobody asserts is a comment with parentheses."
   [#?@(:clj
-       [["instant->date" (java.time.Instant/ofEpochMilli 1234567890123)
-         java.util.Date
-         "java.util.Date and java.time.Instant are both CBOR tag 1, an epoch
-          time with no room for a JVM class name. `:instant-type :instant`
-          picks the other reading; a map holding both cannot get both."]
-        ["sql-date->local-date" (java.sql.Date. 1577884455500)
+       [["sql-date->local-date" (java.sql.Date. 1577884455500)
          java.time.LocalDate
          "written as RFC 8943 tag 1004 (full-date), which is what a date with
           no time-of-day MEANS. The time-of-day is dropped on the way out, so

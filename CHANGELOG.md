@@ -9,7 +9,24 @@ here.
 
 ## Unreleased
 
+### Added
+
+- **`boring.verify/verify!`** checks right after `encode` that the bytes hold
+  the value, for a writer that keeps the only copy. It decodes them without the
+  read handlers and compares the result with the value; a custom type is
+  compared by what its write handler makes of it. Throws
+  `:boring/verification-failed`.
+
 ### Changed
+
+- **A `java.time.Instant` comes back as one.** It was written as tag 0, like a
+  `java.util.Date`, and read as a `Date` cut to milliseconds. The default and
+  `:archival` profiles now write tag 27 `["java/instant", [seconds, nanos]]`.
+  `:interop` and the canonical profiles still write tag 0, and so does
+  `{:instants false}`, for a browser or another language that should get an
+  ordinary date: ClojureScript has no such type and keeps the frame, unless
+  `:instant-type` is a function. Dates and existing data are unaffected.
+  Readers must be upgraded before writers.
 
 - **Seqs round-trip as seqs.** A list, lazy seq, cons or range is now written as
   tag 27 `["clojure/seq", <array>]` under the default `:clojure` profile and

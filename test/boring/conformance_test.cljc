@@ -1807,9 +1807,30 @@
              (str label " -- `=` still holds")))))
 
   #?(:clj
-     (testing ":instant-type is the documented way out of the tag-1 collapse"
-       (let [i (java.time.Instant/ofEpochMilli 1234567890123)]
-         (is (= i (boring/decode (boring/encode i) {:instant-type :instant})))))))
+     (testing ":instant-type is the documented way out of the tag-0 collapse,
+               which :instants false asks for"
+       (let [i (java.time.Instant/ofEpochMilli 1234567890123)
+             bs (boring/encode i {:instants false})]
+         (is (= (java.util.Date/from i) (boring/decode bs)))
+         (is (= i (boring/decode bs {:instant-type :instant})))))))
+
+#?(:cljs nil
+   :default
+   (deftest an-instant-comes-back-as-one
+     (doseq [^java.time.Instant i [(java.time.Instant/ofEpochSecond 0) (java.time.Instant/ofEpochSecond -1 999999999)
+                                   (java.time.Instant/ofEpochSecond 1764504000 123456789)
+                                   java.time.Instant/MIN java.time.Instant/MAX]
+             opts [{} {:stringref false} {:profile :archival} {:instant-type :instant}]]
+       (is (= i (boring/decode (boring/encode i opts) opts)) (str i opts)))
+     (testing "beside the Date of the same moment, and another in its millisecond"
+       (let [v #{(java.util.Date. 5) (java.time.Instant/ofEpochMilli 5) (java.time.Instant/ofEpochSecond 0 5000001)}
+             back (boring/decode (boring/encode v))]
+         (is (= v back))
+         (is (= (frequencies (map class v)) (frequencies (map class back))))))
+     (testing "the profiles other readers know write tag 0"
+       (doseq [profile [:interop :canonical :canonical-rfc7049]]
+         (is (= (vec (boring/encode (java.util.Date. 5) {:profile profile}))
+                (vec (boring/encode (java.time.Instant/ofEpochMilli 5) {:profile profile}))))))))
 
 (deftest decimal-scale-survives-the-platform-boundary
   (testing "1.50M and 1.5M must stay distinct on the WIRE.
@@ -3129,6 +3150,19 @@
    ["clojure/sorted-map" "d81b8272636c6f6a7572652f736f727465642d6d6170a2016161026162"]
    ["clojure/sorted-set" "d81b8272636c6f6a7572652f736f727465642d736574820102"]
    ["clojure/ex-info"    "d81b826f636c6f6a7572652f65782d696e666f83616da1d827623a6101f6"]])
+
+(deftest the-instant-marker-has-one-domain
+  (let [frame (fn [argument] (boring/encode (tagged-literal 'java/instant argument)))
+        millis {:instant-type (fn [ms] [:ms ms])}]
+    (is (= "d81b826c6a6176612f696e7374616e74821a499602d21a075bcd15"
+           (c/bytes->hex (boring/encode (tagged-literal 'java/instant [1234567890 123456789]) {:stringref false}))))
+    (doseq [argument [[0 0] [-1 999999999] [31556889864403196 0] [-31557014167219200 0]]]
+      (is (= (vec (frame argument)) (vec (boring/encode (boring/decode (frame argument)))))))
+    (is (= [:ms 1764504000123] (boring/decode (frame [1764504000 123456789]) millis)))
+    (is (= [:ms -1] (boring/decode (frame [-1 999999999]) millis)))
+    (doseq [argument [nil 5 [] [1] [1 2 3] ["1" 0] [0 -1] [0 1000000000] [0 0.5] {0 0}
+                      [31556889864403204 0] [-31557014167219204 0]]]
+      (is (= :boring/bad-tag-content (err-type #(boring/decode (frame argument)))) (pr-str argument)))))
 
 (deftest tag27-markers-round-trip-to-identical-bytes
   (testing "a marker naming a type ClojureScript does not have used to decode

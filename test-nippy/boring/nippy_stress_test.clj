@@ -54,13 +54,6 @@
         "deserialization CVE family. boring throws rather than opening that "
         "door. Use a defrecord, or register a tag.")
 
-   :instant
-   (str "java.time.Instant and java.util.Date are BOTH CBOR tag 1 -- an epoch "
-        "time, with no room for a JVM class name. A reader chooses one with "
-        ":date-type, so a map holding both cannot return both. This is the "
-        "price of writing a tag every language already reads; a private tag "
-        "would preserve the type and be unreadable outside the JVM.")
-
    :sql-date
    (str "java.sql.Date is a date with no time-of-day wearing a "
         "java.util.Date's millisecond field. boring writes RFC 8943 tag 1004 "
@@ -78,21 +71,13 @@
   (testing "the documented gaps still behave as documented, so a fix that makes
             one obsolete shows up here rather than sitting in a stale comment"
     (is (thrown? Exception (round-trip (:deftype data))))
-    (is (= java.util.Date (class (round-trip (:instant data)))))
     (is (= java.time.LocalDate (class (round-trip (:sql-date data)))))
     (is (= java.sql.Date
            (class (boring/decode (boring/encode (:sql-date data) opts)
                                  (assoc opts :date-type :sql-date))))
         ":date-type gets the legacy class back; the dropped time-of-day does
          not come with it")
-    (is (= (.toEpochMilli ^java.time.Instant (:instant data))
-           (.getTime ^java.util.Date (round-trip (:instant data))))
-        "the instant's VALUE survives; only the JVM class does not")
-    (is (= (:instant data)
-           (boring/decode (boring/encode (:instant data) opts)
-                          (assoc opts :instant-type :instant)))
-        ":instant-type is the escape hatch -- the reader picks which JVM class
-         tag 1 becomes, because the wire cannot say")))
+))
 
 (deftest non-comparable-stress-data-is-also-covered
   (testing "stress-data's `{:comparable? false}` branch holds the types that
@@ -126,7 +111,7 @@
   (testing "a nippy upgrade that adds a key must not slip past silently -- a
             doseq over a bigger map still passes, so the count is asserted"
     (is (= 49 (count data)))
-    (is (= 3 (count known-different)))))
+    (is (= 2 (count known-different)))))
 
 (defn- widens-to [k cls]
   (let [v (get data k), back (round-trip v)]

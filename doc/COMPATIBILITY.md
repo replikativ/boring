@@ -149,6 +149,7 @@ would lose:
 | `clojure/char` | One-character string |
 | `clojure/keyword`, `clojure/symbol` | `[namespace, name]`, for an identifier tag 39 cannot hold |
 | `java/period` | Canonical ISO-8601 period |
+| `java/instant` | `[epoch-seconds, nanoseconds]` |
 | `clojure/ex-info`, `java/throwable` | Error data, as above |
 
 Metadata is included by default; `{:incl-metadata? false}` disables it.
@@ -159,6 +160,11 @@ seq over the decoded vector (`()` when empty), so `'(count ?v)` comes back
 seq. `:interop`, `:canonical` and `:canonical-rfc7049` write a plain array, as
 does `{:seqs false}` under `:clojure`. Data written before the marker existed
 holds plain arrays and still decodes to vectors.
+
+`java/instant` is written under the same profiles, unless `{:instants false}`.
+The others write an `Instant` as tag 0, as `java.util.Date` always is: every
+CBOR reader knows it, and boring reads it as a `Date`. Turn it off where a
+browser or another language should get an ordinary date.
 A caller's registry takes precedence over built-in markers, so avoid these
 names unless deliberately overriding their meaning.
 
@@ -171,6 +177,7 @@ both platforms. Types missing from ClojureScript retain their tag-27 frame:
 | --- | --- | --- |
 | `clojure/char` | `Character` | `TaggedLiteral` |
 | `java/period` | `java.time.Period` | `TaggedLiteral` |
+| `java/instant` | `java.time.Instant` | `TaggedLiteral`, or what an `:instant-type` function makes of the milliseconds |
 | `java/char-array` | `char[]` | `TaggedLiteral` |
 | `java/boolean-array`, `java/string-array`, `java/object-array` | JVM array | `TaggedLiteral` |
 
@@ -244,8 +251,8 @@ written, or has a form of its own:
   refused, Java's and those of other libraries included. Register a handler for
   such a type.
 
-What a type does not keep, such as the nanoseconds of an `Instant` read as a
-`Date`, is in the lists above.
+What a type does not keep, such as the nanoseconds of an `Instant` written as
+tag 0, is in the lists above.
 
 ### Symbols whose text starts with `:`
 

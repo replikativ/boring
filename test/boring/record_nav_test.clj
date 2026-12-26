@@ -92,7 +92,7 @@
    the check that the Java list has not fallen behind the switch beside it."
   ["clojure/sorted-map" "clojure/sorted-set" "clojure/with-meta" "clojure/char"
    "clojure/ex-info" "clojure/queue" "clojure/seq" "java/throwable" "java/boolean-array"
-   "java/char-array" "java/string-array" "java/object-array" "java/period"])
+   "java/char-array" "java/string-array" "java/object-array" "java/period" "java/instant"])
 
 (deftest no-reserved-name-is-descendable
   (testing "S7. All twelve descended and answered before, while `decode` raised
