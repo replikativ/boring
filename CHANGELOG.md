@@ -39,6 +39,33 @@ here.
   held one entry. They still subclass `str`, but compare and hash only as their
   own type. Look keyword keys up with `Keyword(":x")`.
 
+### Fixed
+
+- **What `encode` accepts, `decode` returns.** These were written and came back
+  changed, or could not be read at all:
+  - A keyword or symbol with a slash in its namespace, or in the name of one
+    without a namespace, as `(keyword "http://a.org" "b")`, came back split at
+    the first slash. It is now written as tag 27 `["clojure/keyword"
+    [namespace name]]` or `clojure/symbol`. A reader without the name gets a
+    tagged literal, so upgrade readers before writers. Other identifiers keep
+    their bytes.
+  - Lists nested more than 341 deep, records and sorted maps past 340, and
+    vectors with metadata past 255 were written and refused by the reader. The
+    writer now counts the levels the reader counts and refuses them.
+  - Sets and maps with two array keys of the same content, or a vector and an
+    equal Java list, are refused when written, as byte-array map keys were.
+  - A pattern compiled with flags lost them. It is refused, unless its source
+    sets them.
+  - A `java.util.SortedMap` or `SortedSet`, or another library's sorted
+    collection, with its own comparator was written as a plain map or set. It is
+    refused, as Clojure's own are.
+  - With `:shapes true`, rows spelling one key as `1` and `1N` were written as a
+    document the reader refuses.
+  - A `clojure/sorted-set` or `clojure/sorted-map` frame with duplicates lost
+    them silently. It is refused.
+  - A `BigDecimal` with the scale `Integer/MIN_VALUE` was written with the wrong
+    exponent.
+
 ### Added
 
 - **The Python and Rust reference readers read CBOR sequences.** Python has

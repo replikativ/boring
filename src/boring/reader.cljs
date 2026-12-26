@@ -534,9 +534,14 @@
 (defn- intern-ident [s]
   ;; charCodeAt + == rather than (= ":" (.charAt s 0)): the latter goes through
   ;; cljs.core/-equiv, which the profile showed at 6.8% combined with =.
-  (if (and (pos? (.-length s)) (== 58 (.charCodeAt s 0)))   ; 58 = \:
-    (keyword (.substring s 1))
-    (symbol s)))
+  ;; Split at the FIRST slash, as `Symbol.intern` does on the JVM. The
+  ;; one-argument `keyword` keeps only `a` of `a/b/c`.
+  (let [kw? (and (pos? (.-length s)) (== 58 (.charCodeAt s 0)))   ; 58 = \:
+        start (if kw? 1 0)
+        i (.indexOf s "/")
+        ns (when-not (or (== i -1) (== (.-length s) (inc start))) (.substring s start i))
+        nm (if (nil? ns) (.substring s start) (.substring s (inc i)))]
+    (if kw? (keyword ns nm) (symbol ns nm))))
 
 (def ^:const IDENT-CACHE-MAX 4096)
 
@@ -1021,14 +1026,18 @@
   walked straight out through the typed-error contract; the JVM catches the
   corresponding ClassCastException and reports `:boring/bad-tag-content`. One
   byte of wire reaches this."
-  [coll xs nm]
-  (try
-    (into coll xs)
-    (catch :default e
-      (err :boring/bad-tag-content
-           (str "boring: " nm " members are not mutually comparable ("
-                (.-message e) ")")
-           {:tag 27}))))
+  [^Reader r coll xs nm]
+  (let [sorted (try
+                 (into coll xs)
+                 (catch :default e
+                   (err :boring/bad-tag-content
+                        (str "boring: " nm " members are not mutually comparable ("
+                             (.-message e) ")")
+                        {:tag 27})))]
+    (when (and (.-checkDuplicateKeys r) (not (== (count sorted) (count xs))))
+      (err (if (map? coll) :boring/duplicate-map-key :boring/duplicate-set-element)
+           (str "boring: " nm " has a duplicate member") {:tag 27}))
+    sorted))
 
 (defn- real-date?
   "Whether the leading `YYYY-MM-DD` of `s` is a date that exists.
@@ -1722,12 +1731,12 @@
                  "boring: tag 4 exponent and mantissa must be integers" {:tag 4}))
           ;; THE EXPONENT IS RANGE-CHECKED, as it is on the JVM, where a
           ;; BigDecimal's scale is a 32-bit int and `Reader` refuses anything
-          ;; wider. `c4 82 1a80000000 01` -- exponent 2^31 -- decoded here to a
+          ;; wider. `c4 82 1a80000001 01` -- exponent 2^31+1 -- decoded here to a
           ;; Decimal no JVM peer can construct, so a document written in a
           ;; browser had no reading on the server. The mantissa is deliberately
           ;; NOT bounded: a bignum mantissa is exactly what tag 4 is for.
           (let [en (js/Number e)]
-            (when (or (> en 2147483647) (< en -2147483648))
+            (when (or (> en 2147483648) (< en -2147483647))
               (err :boring/bad-tag-content
                    (str "boring: tag 4 exponent out of range: " e) {:tag 4})))
           (data/decimal e m)))
@@ -2013,9 +2022,9 @@
                (do (when-not (map? argument)
                      (err :boring/bad-tag-content
                           "boring: clojure/sorted-map must wrap a map" {:tag 27}))
-                   (sorted-content (sorted-map) argument "clojure/sorted-map"))
+                   (sorted-content r (sorted-map) argument "clojure/sorted-map"))
                "clojure/sorted-set"
-               (sorted-content (sorted-set)
+               (sorted-content r (sorted-set)
                                (seq-content argument "clojure/sorted-set")
                                "clojure/sorted-set")
                "clojure/queue"      (into cljs.core/PersistentQueue.EMPTY
@@ -2035,6 +2044,14 @@
                ;; accepts what the other platform rejects is a parser
                ;; differential, and it does not stop being one because the
                ;; value it produces here is a carrier rather than the type.
+               ("clojure/keyword" "clojure/symbol")
+               (do (when-not (and (vector? argument) (== 2 (count argument))
+                                  (or (nil? (nth argument 0)) (string? (nth argument 0)))
+                                  (string? (nth argument 1)))
+                     (err :boring/bad-tag-content
+                          (str "boring: " nm " must wrap [namespace name]") {:tag 27}))
+                   ((if (= nm "clojure/keyword") keyword symbol)
+                    (nth argument 0) (nth argument 1)))
                "clojure/char"
                (do (when-not (and (string? argument) (== 1 (count argument)))
                      (err :boring/bad-tag-content

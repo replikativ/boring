@@ -184,8 +184,8 @@
   (when (pos? (.-size (.-srKeys w))) (.clear (.-srKeys w)))
   (when (pos? (.-size (.-identStrings w))) (.clear (.-identStrings w)))
   (set! (.-srNext w) 0)
-  ;; `depth` and `metaWrapped` too. `enter!` increments BEFORE the try/finally
-  ;; that decrements, so a value rejected at the cap left the counter raised on
+  ;; `depth` and `metaWrapped` too. `nest!` increments BEFORE the try/finally
+  ;; that restores it, so a value rejected at the cap left the counter raised on
   ;; a reusable writer -- and the next shallow `encode-into!` was rejected too,
   ;; each failure raising it further. A typed error that poisons the writer is
   ;; worse than an untyped one, because it looks recoverable. The JVM reset
@@ -510,7 +510,9 @@
                     {:type :boring/reserved-tag :tag t}))
     :else t))
 
-(defn write-stringref-namespace! [^Writer w] (head! w TAG TAG-SR-NS))
+(defn write-stringref-namespace! [^Writer w]
+  (head! w TAG TAG-SR-NS)
+  (set! (.-depth w) (inc (.-depth w))))   ; a level to the reader; see `nest!`
 
 (defn- write-ident! [^Writer w s]
   (head! w TAG TAG-IDENTIFIER)
@@ -540,6 +542,31 @@
         (let [d (- (aget a i) (aget b i))]
           (if (zero? d) (recur (inc i)) d))
         0))))
+
+(defn- nest!
+  "Count `levels` of nesting for the value being written. `write-value!` counts
+  one per value and restores the count after it; a value written as more than
+  one tag or container adds the others, because the reader counts each of them.
+  MIRRORS `Writer.nest`."
+  [^Writer w levels]
+  ;; Checked BEFORE incrementing, and against the parent's spend as well as our
+  ;; own -- see `depthOffset`.
+  (when (> (+ (.-depth w) levels (.-depthOffset w)) (.-maxDepth w))
+    (throw (ex-info (str "boring: value nested deeper than maxDepth ("
+                         (.-maxDepth w) ")")
+                    {:type :boring/max-depth-exceeded
+                     :max-depth (.-maxDepth w)})))
+  (set! (.-depth w) (+ (.-depth w) levels)))
+
+(defn- frame!
+  "Tag 27 `[name <argument>]`, and the `levels` it adds with what the caller
+  writes in place as the argument."
+  [^Writer w name levels]
+  (nest! w 2)                    ; the pair, and the name, which can be a reference
+  (head! w TAG TAG-GENERIC-OBJ)
+  (head! w ARRAY 2)
+  (write-string! w name)
+  (nest! w (- levels 2)))
 
 (defn- canonical-sub-writer
   "A scratch writer configured to encode a canonical sub-item.
@@ -614,10 +641,11 @@
       (.set (.-buf w) eb (.-pos w))
       (set! (.-pos w) (+ (.-pos w) (.-length eb))))))
 
-(defn- check-byte-string-keys!
-  "Refuse a map whose keys include two byte strings with the same CONTENT.
+(defn- check-byte-strings!
+  "Refuse map keys or set elements that include two byte strings with the same
+  CONTENT.
 
-  Mirrors `Writer.checkByteStringKeys`. Two distinct `js/Uint8Array` objects
+  Mirrors `Writer.checkMapKeys`. Two distinct `js/Uint8Array` objects
   are two keys to a ClojureScript map -- they hash by identity -- and ONE key
   in CBOR, which is by content (RFC 8949 5.6). So the map encoded cleanly here
   and boring's own reader then rejected the result as
@@ -631,24 +659,23 @@
 
   O(k^2) in the number of byte-string keys and nothing else: maps with none
   pay one `instance?` per key and never allocate."
-  [m]
+  [ks type message]
   (let [seen (array)]
-    (doseq [k (keys m)]
+    (doseq [k ks]
       (when (instance? js/Uint8Array k)
         (doseq [b seen]
           (when (and (== (.-length b) (.-length k))
                      (loop [i 0] (cond (== i (.-length b)) true
                                        (== (aget b i) (aget k i)) (recur (inc i))
                                        :else false)))
-            (throw (ex-info (str "boring: two map keys are byte strings with the same "
-                                 "content, which is ONE key in CBOR (RFC 8949 5.6). "
-                                 "This map cannot be encoded without producing a "
-                                 "duplicate key.")
-                            {:type :boring/duplicate-map-key}))))
+            (throw (ex-info message {:type type}))))
         (.push seen k)))))
 
 (defn- write-map-entries! [^Writer w m]
-  (check-byte-string-keys! m)
+  (check-byte-strings! (keys m) :boring/duplicate-map-key
+                       (str "boring: two keys of this map have the same content, which is ONE key"
+                            " in CBOR (RFC 8949 5.6). This map cannot be encoded without producing"
+                            " a duplicate key."))
   (if-not (.-canonical w)
     (do (head! w MAP (count m))
         (doseq [[k v] m] (write-value! w k) (write-value! w v)))
@@ -788,6 +815,7 @@
                          (+ total-padding (- (inc mx) sz))))))))))))
 
 (defn- write-shaped-array! [^Writer w v ks]
+  (nest! w 3)
   (head! w TAG TAG-SHAPED-ARRAY)
   (head! w ARRAY 2)
   (head! w ARRAY (count ks))
@@ -831,18 +859,6 @@
 
 (declare write-value!*)
 
-(defn- enter! [^Writer w]
-  ;; Checked BEFORE incrementing, and against the parent's spend as well as our
-  ;; own -- see `depthOffset`.
-  (when (> (+ (inc (.-depth w)) (.-depthOffset w)) (.-maxDepth w))
-    (throw (ex-info (str "boring: value nested deeper than maxDepth ("
-                         (.-maxDepth w) ")")
-                    {:type :boring/max-depth-exceeded
-                     :max-depth (.-maxDepth w)})))
-  (set! (.-depth w) (inc (.-depth w))))
-
-(defn- exit! [^Writer w] (set! (.-depth w) (dec (.-depth w))))
-
 (defn write-value! [^Writer w x]
   ;; Consume the flag on ENTRY, so the wrapper is not re-applied to the value it
   ;; just wrapped while CHILDREN stay eligible for their own metadata. Leaving
@@ -852,17 +868,34 @@
     (if-let [m (and (.-inclMetadata w) (not wrapped?)
                     (satisfies? IWithMeta x)
                     (not-empty (meta x)))]
-      (do (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-          (write-string! w NAME-WITH-META)
-          (head! w ARRAY 2)
-          (write-value! w m)
-          (set! (.-metaWrapped w) true)
-          (write-value! w x))
+      (let [outer (.-depth w)]
+        (frame! w NAME-WITH-META 3)
+        (head! w ARRAY 2)
+        (write-value! w m)
+        (set! (.-metaWrapped w) true)
+        (write-value! w x)
+        (set! (.-depth w) outer))
       ;; Depth counted around every value, matching the JVM writer: the
       ;; recursion is per value, so that is where the cap belongs.
-      (do (enter! w)
-          (try (write-value!* w x)
-               (finally (exit! w)))))))
+      (let [outer (.-depth w)]
+        (nest! w 1)
+        (try (write-value!* w x)
+             (finally (set! (.-depth w) outer)))))))
+
+(defn- reads-back?
+  "Whether the printed text of a keyword or symbol reads back as it: a reader
+  splits tag 39's text at the FIRST slash. MIRRORS `Writer.readsBack`."
+  [x]
+  (let [ns (namespace x) nm (name x)]
+    (if (some? ns)
+      (and (neg? (.indexOf ns "/")) (not (and (== 0 (.-length ns)) (== 0 (.-length nm)))))
+      (or (neg? (.indexOf nm "/")) (= "/" nm)))))
+
+(defn- write-ident-frame! [^Writer w marker x]
+  (frame! w marker 3)
+  (head! w ARRAY 2)
+  (if-let [ns (namespace x)] (write-string! w ns) (write-nil! w))
+  (write-string! w (name x)))
 
 (defn- write-value!* [^Writer w x]
   (cond
@@ -882,7 +915,9 @@
       (if (.-preserveWidth w) (write-f64! w x) (write-shortest-float! w x)))
 
     (string? x) (write-string! w x)
-    (keyword? x) (write-ident! w (ident-string w x))
+    (keyword? x) (if (reads-back? x)
+                   (write-ident! w (ident-string w x))
+                   (write-ident-frame! w "clojure/keyword" x))
     (boolean? x) (write-bool! w x)
     (symbol? x)
     ;; A symbol printing with a leading ':' -- `(symbol ":a")` or
@@ -898,7 +933,9 @@
                              " as a symbol in Clojure or EDN either; use a keyword or a"
                              " string.")
                         {:type :boring/unsupported-type :value x})))
-      (write-ident! w s))
+      (if (reads-back? x)
+        (write-ident! w s)
+        (write-ident-frame! w "clojure/symbol" x)))
 
     (instance? js/Uint8Array x) (write-bytes! w x)
     (= "bigint" (goog/typeOf x)) (write-bigint! w x)
@@ -943,13 +980,15 @@
                      "express, so there is no valid tag 0 text for it; encode the epoch "
                      "value yourself if you need this range")
                 {:type :boring/unrepresentable-date :value s :tag 0})))
+      (nest! w 1)                       ; the text can be a reference
       (head! w TAG TAG-DATETIME)
       (write-string! w s))
 
     ;; Before uuid?: a RegExp is not a uuid, but keeping the registered-tag
     ;; branches together makes the ordering constraint visible.
     (regexp? x)
-    (do (head! w TAG TAG-REGEX)
+    (do (nest! w 1)
+        (head! w TAG TAG-REGEX)
         ;; .-source is the pattern without delimiters or flags, matching what
         ;; tag 35 carries and what the JVM writes from Pattern.toString().
         (write-string! w (.-source x)))
@@ -969,13 +1008,15 @@
     ;; Decimal / Rational re-encode to the same tags the JVM writes, so a value
     ;; created on either platform reads back correctly on the other.
     (data/decimal? x)
-    (do (head! w TAG TAG-DECIMAL)
+    (do (nest! w 1)
+        (head! w TAG TAG-DECIMAL)
         (head! w ARRAY 2)
         (write-value! w (:exponent x))
         (write-value! w (:mantissa x)))
 
     (data/rational? x)
-    (do (head! w TAG TAG-RATIONAL)
+    (do (nest! w 1)
+        (head! w TAG TAG-RATIONAL)
         (head! w ARRAY 2)
         (write-value! w (:numerator x))
         (write-value! w (:denominator x)))
@@ -1018,9 +1059,7 @@
     ;; re-encoding such a value emit a malformed frame, which breaks the
     ;; lossless-passthrough guarantee UnknownRecord exists for.
     (data/unknown-record? x)
-    (do (head! w TAG TAG-GENERIC-OBJ)
-        (head! w ARRAY 2)
-        (write-string! w (data/record-type x))
+    (do (frame! w (data/record-type x) (if (map? (data/record-fields x)) 2 1))
         (let [fields (data/record-fields x)]
           (if (map? fields)
             (write-map-entries! w fields)
@@ -1035,23 +1074,18 @@
     ;; -- message, data, cause -- so it crosses to a JVM peer as a real
     ;; ex-info rather than a string.
     (instance? cljs.core/ExceptionInfo x)
-    (do (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-        (write-string! w "clojure/ex-info")
+    (do (frame! w "clojure/ex-info" 3)
         (head! w ARRAY 3)
         (write-string! w (or (ex-message x) ""))
         (write-value! w (or (ex-data x) {}))
         (write-value! w (ex-cause x)))
 
     (tagged-literal? x)
-    (do (head! w TAG TAG-GENERIC-OBJ)
-        (head! w ARRAY 2)
-        (write-string! w (str (:tag x)))
+    (do (frame! w (str (:tag x)) 1)
         (write-value! w (:form x)))
 
     (record? x)
-    (do (head! w TAG TAG-GENERIC-OBJ)
-        (head! w ARRAY 2)
-        (write-string! w (data/record-type-name x))
+    (do (frame! w (data/record-type-name x) 2)
         ;; THE RECORD ITSELF, not `(into {} x)`. `Writer.writeRecordFields`
         ;; iterates in DECLARATION order, and a record seqs in declaration
         ;; order here too -- but `into {}` does not preserve it. Up to eight
@@ -1073,33 +1107,34 @@
     (do (when-not (identical? compare (.-comp x))
           (throw (ex-info "boring: cannot encode a sorted-map with a custom comparator -- the comparator is code, and rebuilding with `compare` would sort differently"
                           {:type :boring/unsupported-type :value x})))
-        (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-        (write-string! w NAME-SORTED-MAP)
+        (frame! w NAME-SORTED-MAP 2)
         (write-map-entries! w x))
 
     (instance? PersistentTreeSet x)
     (do (when-not (identical? compare (.-comp (.-tree-map x)))
           (throw (ex-info "boring: cannot encode a sorted-set with a custom comparator -- the comparator is code, and rebuilding with `compare` would sort differently"
                           {:type :boring/unsupported-type :value x})))
-        (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-        (write-string! w NAME-SORTED-SET)
+        (frame! w NAME-SORTED-SET 2)
         (head! w ARRAY (count x))
         (doseq [e x] (write-value! w e)))
 
     (instance? PersistentQueue x)
-    (do (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-        (write-string! w NAME-QUEUE)
+    (do (frame! w NAME-QUEUE 2)
         (head! w ARRAY (count x))
         (doseq [e x] (write-value! w e)))
 
     (map? x) (write-map-entries! w x)
 
     (set? x)
-    (if (.-canonical w)
-      (write-set-canonical! w x)
-      (do (head! w TAG TAG-SET)
-          (head! w ARRAY (count x))
-          (doseq [v x] (write-value! w v))))
+    (do (check-byte-strings! x :boring/duplicate-set-element
+                             (str "boring: two elements of this set are byte strings with the"
+                                  " same content, which is ONE element in CBOR, so it cannot be"
+                                  " encoded without producing a duplicate."))
+        (if (.-canonical w)
+          (write-set-canonical! w x)
+          (do (head! w TAG TAG-SET)
+              (head! w ARRAY (count x))
+              (doseq [v x] (write-value! w v)))))
 
     (or (vector? x) (seq? x) (list? x))
     (let [v (if (and (counted? x) (vector? x)) x (vec x))
@@ -1107,8 +1142,7 @@
       ;; The marker wraps the array; it does not replace it. `list?` implies
       ;; `seq?` here (List and EmptyList are both ISeq), so one test covers both.
       (when (and (.-seqs w) (seq? x))
-        (head! w TAG TAG-GENERIC-OBJ) (head! w ARRAY 2)
-        (write-string! w NAME-SEQ))
+        (frame! w NAME-SEQ 2))
       (if ks
         (write-shaped-array! w v ks)
         (do (head! w ARRAY (count v))

@@ -114,6 +114,8 @@ public final class Writer {
      * interval. The ISO-8601 form is what java.time itself parses.
      */
     private static final String NAME_CHAR       = "clojure/char";
+    private static final String NAME_KEYWORD    = "clojure/keyword";
+    private static final String NAME_SYMBOL     = "clojure/symbol";
     private static final String NAME_PERIOD     = "java/period";
 
     /**
@@ -1588,9 +1590,10 @@ public final class Writer {
      * §2 needs this, since 1.50M is not equal to 1.5M for their purposes.
      */
     void writeBigDecimal(java.math.BigDecimal v) {
+        nest(2);
         head(TAG, TAG_DECIMAL);
         head(ARRAY, 2);
-        writeLong(-v.scale());
+        writeLong(-(long) v.scale());
         java.math.BigInteger unscaled = v.unscaledValue();
         // The tag already establishes this is a decimal, so the mantissa uses
         // the compact integer form whenever it fits regardless of :preserve-width.
@@ -1847,7 +1850,7 @@ public final class Writer {
      */
     private static boolean plainMap(Object o) {
         if (!(o instanceof Map) || o instanceof clojure.lang.IRecord) return false;
-        if (o instanceof clojure.lang.Sorted) return false;
+        if (o instanceof clojure.lang.Sorted || o instanceof java.util.SortedMap) return false;
         return !(o instanceof clojure.lang.IObj)
                || ((clojure.lang.IObj) o).meta() == null;
     }
@@ -1956,7 +1959,8 @@ public final class Writer {
             totalPadding += (maxPos + 1) - size;
             totalEntries += size;
         }
-        if (order.isEmpty()) return null;
+        // Two rows can spell one CBOR key differently, `1` and `1N`.
+        if (order.isEmpty() || !Reader.distinct(order)) return null;
         return worthShaping(order, totalEntries, totalPadding) ? order.toArray() : null;
     }
 
@@ -2046,6 +2050,7 @@ public final class Writer {
     @SuppressWarnings("rawtypes")
     private void writeShapedArray(List l, Object[] keys) {
         int nk = keys.length, nr = l.size();
+        nest(3);
         head(TAG, TAG_SHAPED_ARRAY);
 
         // The outer [keys, rows] pair. Two entries, so only reachable at
@@ -2138,9 +2143,7 @@ public final class Writer {
      * is the whole reason UnknownRecord keeps the payload at all.
      */
     private void writeRecordFrame(String typeName, Object fields) {
-        head(TAG, TAG_GENERIC_OBJ);
-        head(ARRAY, 2);
-        writeString(typeName);
+        frame(typeName, fields instanceof Map ? 2 : 1);
         if (fields instanceof Map) writeRecordFields(fields);
         else writeValue(fields);
     }
@@ -2168,6 +2171,17 @@ public final class Writer {
                 "boring: cannot encode a " + what + " with a custom comparator -- the"
                 + " comparator is code, and rebuilding with `compare` would sort"
                 + " differently. Convert to a plain map/set, or register a handler.");
+    }
+
+    /** The same for a sorted collection of Java's or of a library, which would
+     *  otherwise be written as a plain one. */
+    private static void requireNaturalOrder(Object x) {
+        if (x instanceof clojure.lang.Sorted)
+            requireDefaultComparator(((clojure.lang.Sorted) x).comparator(), "sorted collection");
+        else if (x instanceof java.util.SortedMap)
+            requireDefaultComparator(((java.util.SortedMap<?, ?>) x).comparator(), "sorted map");
+        else if (x instanceof java.util.SortedSet)
+            requireDefaultComparator(((java.util.SortedSet<?>) x).comparator(), "sorted set");
     }
 
     /**
@@ -2210,9 +2224,12 @@ public final class Writer {
         if (anchors != null) fillNode(slot, start, n, anchors, walkAcc);
     }
 
-    /** An array of `n` elements from any Iterable, indexed if it is big enough. */
+    /** An array of the `n` elements of `it`, indexed if it is big enough. The
+     *  array of a set is checked, see wireEqualsOthers. */
     @SuppressWarnings("rawtypes")
-    private void writeArrayOf(Iterable it, int n) {
+    private void writeArrayOf(java.util.Collection it, int n, boolean set) {
+        boolean suspect = set && it.getClass() != clojure.lang.PersistentHashSet.class
+            && !(it instanceof clojure.lang.IPersistentSet);
         long start = absOffset();
         head(ARRAY, n);
         long[] anchors = indexing(n) ? new long[anchorCount(n)] : null;
@@ -2225,9 +2242,14 @@ public final class Writer {
                 anchors[a++] = idxOffset(pos); countdown = idxStride;
             }
             walkAcc += idxItemsWritten - itemsAtStart;
+            if (set && !suspect) suspect = wireEqualsOthers(o);
             writeValue(o);
         }
         if (seen != n) countMismatch(n, seen);
+        if (suspect && !Reader.distinct(it))
+            throw Err.of("duplicate-set-element",
+                "boring: two elements of this set are ONE element in CBOR, so it cannot"
+                + " be encoded without producing a duplicate.");
         if (anchors != null) fillNode(slot, start, n, anchors, walkAcc);
     }
 
@@ -2359,11 +2381,11 @@ public final class Writer {
         // bytes -- encoded to `a2 42 0102 6161 42 0102 6162`, a CBOR map with
         // the same key twice, which this library's own reader now rejects.
         //
-        // Checked only when a byte-string key is actually present, so ordinary
-        // maps pay one instanceof per key and nothing else. The canonical path
+        // Checked only when an array or a Java collection is a key, so ordinary
+        // maps pay one look at each key and nothing else. The canonical path
         // catches this already, by comparing encoded keys; the ORDINARY path
         // had no equivalent.
-        checkByteStringKeys(m, n);
+        checkMapKeys(m);
 
         if (!indexing(n)) {                     // the ordinary path
             int seen = 0;
@@ -2472,8 +2494,7 @@ public final class Writer {
     void writeInstant(java.time.Instant t) {
         String s = rfc3339(java.time.format.DateTimeFormatter.ISO_INSTANT.format(t),
                            TAG_DATETIME);
-        head(TAG, TAG_DATETIME);
-        writeString(s);
+        taggedText(TAG_DATETIME, s);
     }
 
     void writeUUID(java.util.UUID u) {
@@ -2487,6 +2508,7 @@ public final class Writer {
 
     /** Tag 30, rational number: [numerator, denominator]. */
     void writeRatio(clojure.lang.Ratio r) {
+        nest(2);
         head(TAG, TAG_RATIONAL);
         head(ARRAY, 2);
         writeBigIntegerCompact(r.numerator);
@@ -2557,27 +2579,47 @@ public final class Writer {
                  || c == clojure.lang.Symbol.class);
     }
 
-    /**
-     * Refuse a map whose byte-string keys are content-equal. See writeMapValue.
-     * O(k^2) in the number of BYTE-STRING keys only, which is nearly always 0.
-     */
+    /** Refuse a map with two keys that are one key in CBOR. See writeMapValue
+     *  and wireEqualsOthers. */
     @SuppressWarnings("rawtypes")
-    private void checkByteStringKeys(Map m, int n) {
-        byte[][] seen = null;
-        int c = 0;
-        for (Object o : m.entrySet()) {
-            Object k = ((Map.Entry) o).getKey();
-            if (!(k instanceof byte[])) continue;
-            if (seen == null) seen = new byte[n][];
-            byte[] b = (byte[]) k;
-            for (int i = 0; i < c; i++)
-                if (java.util.Arrays.equals(seen[i], b))
-                    throw Err.of("duplicate-map-key",
-                        "boring: two map keys are byte strings with the same content,"
-                        + " which is ONE key in CBOR (RFC 8949 5.6). This map cannot"
-                        + " be encoded without producing a duplicate key.");
-            seen[c++] = b;
-        }
+    private static void checkMapKeys(Map m) {
+        boolean suspect = m.getClass() != clojure.lang.PersistentArrayMap.class
+            && m.getClass() != clojure.lang.PersistentHashMap.class
+            && !(m instanceof clojure.lang.IPersistentMap);
+        if (!suspect)
+            for (Object o : m.entrySet())
+                if (wireEqualsOthers(((Map.Entry) o).getKey())) { suspect = true; break; }
+        if (suspect && !Reader.distinct(m.keySet()))
+            throw Err.of("duplicate-map-key",
+                "boring: two keys of this map have the same content, which is ONE key in"
+                + " CBOR (RFC 8949 5.6). This map cannot be encoded without producing a"
+                + " duplicate key.");
+    }
+
+    private static void requireFlagsFromSource(java.util.regex.Pattern p) {
+        int flags;
+        try { flags = java.util.regex.Pattern.compile(p.pattern()).flags(); }
+        catch (java.util.regex.PatternSyntaxException e) { flags = -1; }   // LITERAL
+        if (flags != p.flags())
+            throw Err.of("unsupported-type",
+                "boring: cannot encode a pattern compiled with flags -- tag 35 carries"
+                + " the source alone. Write them into the source, as in (?i)abc.",
+                "class", java.util.regex.Pattern.class.getName());
+    }
+
+    /**
+     * Whether Clojure tells `k` from another value that decodes the same: arrays
+     * with the same content, or a list and a vector with the same elements. A
+     * set or the keys of a map with such a pair would be written with a
+     * duplicate, which the reader refuses. A Clojure collection of anything
+     * else cannot hold one, so it costs one look at each element.
+     */
+    private static boolean wireEqualsOthers(Object k) {
+        if (k instanceof clojure.lang.Keyword || k instanceof String || k instanceof Long)
+            return false;                       // nearly every key there is
+        return k != null && (k.getClass().isArray()
+            || ((k instanceof java.util.Collection || k instanceof Map)
+                && !(k instanceof clojure.lang.IPersistentCollection)));
     }
 
     /** Length of a primitive row, without knowing which primitive it is. */
@@ -2620,6 +2662,7 @@ public final class Writer {
             for (Object r : rows) writeValue(r);
             return;
         }
+        nest(2);
         head(TAG, TAG_MULTI_DIM_ROW);
         head(ARRAY, 2);
         head(ARRAY, 2);                 // dimensions, row-major
@@ -3215,6 +3258,7 @@ public final class Writer {
     /** Open a stringref namespace: tag 256 wrapping the next value. */
     public void writeStringrefNamespace() {
         head(TAG, TAG_SR_NS);
+        depth++;
     }
 
     /**
@@ -3225,6 +3269,26 @@ public final class Writer {
     private void writeIdent(String s) {
         head(TAG, TAG_IDENTIFIER);
         writeString(s);   // writeString handles the stringref substitution
+    }
+
+    /**
+     * Whether the printed text of `s` reads back as `s`. Tag 39 holds that text,
+     * and a reader splits it at the FIRST slash, so {@code (keyword
+     * "http://a.org" "b")} would come back with the namespace "http:".
+     */
+    private static boolean readsBack(clojure.lang.Symbol s) {
+        String ns = s.getNamespace();
+        if (ns != null) return ns.indexOf('/') < 0 && !(ns.isEmpty() && s.getName().isEmpty());
+        String name = s.getName();
+        return name.indexOf('/') < 0 || name.equals("/");
+    }
+
+    /** An identifier tag 39 cannot hold, as its two parts. See readsBack. */
+    private void writeIdentFrame(String marker, clojure.lang.Symbol s) {
+        frame(marker, 3);
+        head(ARRAY, 2);
+        if (s.getNamespace() == null) writeNull(); else writeString(s.getNamespace());
+        writeString(s.getName());
     }
 
     /**
@@ -3262,6 +3326,7 @@ public final class Writer {
         // leaving it set would suppress meta on every nested value too.
         boolean wrapped = metaWrapped;
         metaWrapped = false;
+        int outer = depth;
         if (inclMetadata && !wrapped && x instanceof clojure.lang.IObj) {
             clojure.lang.IPersistentMap m = ((clojure.lang.IObj) x).meta();
             if (m != null && m.count() > 0) {
@@ -3269,18 +3334,15 @@ public final class Writer {
                 head(ARRAY, 2);
                 writeString(NAME_WITH_META);
                 head(ARRAY, 2);
+                nest(3);
                 writeValue(m);
                 metaWrapped = true;
                 writeValue(x);
+                depth = outer;
                 return;
             }
         }
-        if (++depth + depthOffset > maxDepth) {
-            depth = 0;
-            throw Err.of("max-depth-exceeded",
-                "boring: value nested deeper than maxDepth (" + maxDepth + ")",
-                "max-depth", (long) maxDepth);
-        }
+        nest(1);
         // No try/finally. The exception table around EVERY value write is not
         // free -- this is the hottest method in the encoder, 25.5% of samples
         // on datom-maps-200 -- and the invariant it protects is already
@@ -3292,7 +3354,40 @@ public final class Writer {
         // uphold, after a depth left raised by a failed encode poisoned every
         // later call on a reused writer.
         writeValueInner(x);
-        depth--;
+        depth = outer;
+    }
+
+    /**
+     * Count `levels` of nesting for the value being written. `writeValue`
+     * counts one per value and restores the count after it; a value written as
+     * more than one tag or container adds the others here, because the reader
+     * counts each of them. Counting only values let a list 342 deep, whose
+     * marker makes three levels of every one, be written and never read back.
+     */
+    private void nest(int levels) {
+        if ((depth += levels) + depthOffset > maxDepth) {
+            depth = 0;
+            throw Err.of("max-depth-exceeded",
+                "boring: value nested deeper than maxDepth (" + maxDepth + ")",
+                "max-depth", (long) maxDepth);
+        }
+    }
+
+    /** A tag on a string, which can be a reference, a tag of its own. */
+    private void taggedText(long tag, String s) {
+        nest(1);
+        head(TAG, tag);
+        writeString(s);
+    }
+
+    /** Tag 27 {@code [name, argument]}, and the `levels` it adds with what the
+     *  caller writes in place as the argument. */
+    private void frame(String name, int levels) {
+        nest(2);                  // the pair, and the name, which can be a reference
+        head(TAG, TAG_GENERIC_OBJ);
+        head(ARRAY, 2);
+        writeString(name);
+        nest(levels - 2);
     }
 
     @SuppressWarnings("rawtypes")
@@ -3303,7 +3398,8 @@ public final class Writer {
         if (c == String.class)  { writeString((String) x); return; }
         if (c == clojure.lang.Keyword.class) {
             clojure.lang.Keyword k = (clojure.lang.Keyword) x;
-            writeIdent(k.toString());   // ":ns/name"; Keyword caches this
+            if (readsBack(k.sym)) writeIdent(k.toString());   // ":ns/name"; Keyword caches this
+            else writeIdentFrame(NAME_KEYWORD, k.sym);
             return;
         }
         if (c == Double.class)  { writeDouble((Double) x); return; }
@@ -3320,7 +3416,8 @@ public final class Writer {
         if (c == clojure.lang.Symbol.class) {
             String s = x.toString();   // "ns/name"; Symbol caches this
             if (!s.isEmpty() && s.charAt(0) == ':') throw colonSymbol(s);
-            writeIdent(s);
+            if (readsBack((clojure.lang.Symbol) x)) writeIdent(s);
+            else writeIdentFrame(NAME_SYMBOL, (clojure.lang.Symbol) x);
             return;
         }
         if (c == byte[].class)  { writeBytes((byte[]) x); return; }
@@ -3385,6 +3482,7 @@ public final class Writer {
             // the base in seconds; key -9 the nanosecond fraction, omitted when
             // zero so a whole-second duration costs one entry rather than two.
             java.time.Duration d = (java.time.Duration) x;
+            nest(1);
             head(TAG, TAG_DURATION);
             int nanos = d.getNano();
             head(MAP, nanos == 0 ? 1 : 2);
@@ -3395,8 +3493,7 @@ public final class Writer {
         if (c == java.time.LocalDate.class) {
             // ISO-8601 == RFC 3339 full-date, but only inside 0000-9999; see rfc3339.
             String s = rfc3339(x.toString(), TAG_FULL_DATE);
-            head(TAG, TAG_FULL_DATE);
-            writeString(s);
+            taggedText(TAG_FULL_DATE, s);
             return;
         }
         if (c == java.sql.Date.class) {
@@ -3404,38 +3501,31 @@ public final class Writer {
             // meaningless and its toInstant() throws. Tag 1004 is the registered
             // full-date form, so it goes there rather than through tag 0.
             String s = rfc3339(((java.sql.Date) x).toLocalDate().toString(), TAG_FULL_DATE);
-            head(TAG, TAG_FULL_DATE);
-            writeString(s);
+            taggedText(TAG_FULL_DATE, s);
             return;
         }
         if (c == java.net.URI.class) {
-            head(TAG, TAG_URI);
-            writeString(x.toString());
+            taggedText(TAG_URI, x.toString());
             return;
         }
         if (c == java.util.regex.Pattern.class) {
-            // Tag 35 carries the pattern SOURCE, not the flags. Java's
-            // toString() is the source alone, so a Pattern compiled with
-            // CASE_INSENSITIVE round-trips as a case-SENSITIVE one. Documented
-            // rather than silently papered over: the alternative is inventing a
-            // private tag for flags, and tag 35 is what a foreign reader
-            // understands.
-            head(TAG, TAG_REGEX);
-            writeString(x.toString());
+            // Tag 35 carries the pattern SOURCE, not the flags. A pattern that
+            // means something else without its flags is refused; flags written
+            // inside the source, `(?i)`, are part of it.
+            java.util.regex.Pattern p = (java.util.regex.Pattern) x;
+            if (p.flags() != 0) requireFlagsFromSource(p);
+            taggedText(TAG_REGEX, x.toString());
             return;
         }
         if (c == Character.class) {
-            head(TAG, TAG_GENERIC_OBJ);
-            head(ARRAY, 2);
-            writeString(NAME_CHAR);
+            frame(NAME_CHAR, 2);
             writeString(String.valueOf(((Character) x).charValue()));
             return;
         }
         if (x instanceof Throwable) {
             Throwable t = (Throwable) x;
             boolean exInfo = x instanceof clojure.lang.ExceptionInfo;
-            head(TAG, TAG_GENERIC_OBJ); head(ARRAY, 2);
-            writeString(exInfo ? NAME_EX_INFO : NAME_THROWABLE);
+            frame(exInfo ? NAME_EX_INFO : NAME_THROWABLE, 3);
             head(ARRAY, 3);
             if (exInfo) {
                 writeString(t.getMessage() == null ? "" : t.getMessage());
@@ -3450,38 +3540,32 @@ public final class Writer {
         }
         if (c == boolean[].class) {
             boolean[] a = (boolean[]) x;
-            head(TAG, TAG_GENERIC_OBJ); head(ARRAY, 2);
-            writeString(NAME_BOOLEAN_ARRAY);
+            frame(NAME_BOOLEAN_ARRAY, 2);
             head(ARRAY, a.length);
             for (boolean b : a) writeBoolean(b);
             return;
         }
         if (c == char[].class) {
-            head(TAG, TAG_GENERIC_OBJ); head(ARRAY, 2);
-            writeString(NAME_CHAR_ARRAY);
+            frame(NAME_CHAR_ARRAY, 2);
             writeString(new String((char[]) x));
             return;
         }
         if (c == String[].class) {
             String[] a = (String[]) x;
-            head(TAG, TAG_GENERIC_OBJ); head(ARRAY, 2);
-            writeString(NAME_STRING_ARRAY);
+            frame(NAME_STRING_ARRAY, 3);
             head(ARRAY, a.length);
             for (String v : a) { if (v == null) writeNull(); else writeString(v); }
             return;
         }
         if (c == Object[].class) {
             Object[] a = (Object[]) x;
-            head(TAG, TAG_GENERIC_OBJ); head(ARRAY, 2);
-            writeString(NAME_OBJECT_ARRAY);
+            frame(NAME_OBJECT_ARRAY, 2);
             head(ARRAY, a.length);
             for (Object v : a) writeValue(v);
             return;
         }
         if (c == java.time.Period.class) {
-            head(TAG, TAG_GENERIC_OBJ);
-            head(ARRAY, 2);
-            writeString(NAME_PERIOD);
+            frame(NAME_PERIOD, 2);
             writeString(x.toString());               // ISO-8601, e.g. "P1Y1M1D"
             return;
         }
@@ -3496,24 +3580,18 @@ public final class Writer {
         // the one that was stored, which is worse than not storing it.
         if (x instanceof clojure.lang.PersistentTreeMap) {
             requireDefaultComparator(((clojure.lang.PersistentTreeMap) x).comparator(), "sorted-map");
-            head(TAG, TAG_GENERIC_OBJ);
-            head(ARRAY, 2);
-            writeString(NAME_SORTED_MAP);
+            frame(NAME_SORTED_MAP, 2);
             writeMapValue((Map) x);
             return;
         }
         if (x instanceof clojure.lang.PersistentTreeSet) {
             requireDefaultComparator(((clojure.lang.PersistentTreeSet) x).comparator(), "sorted-set");
-            head(TAG, TAG_GENERIC_OBJ);
-            head(ARRAY, 2);
-            writeString(NAME_SORTED_SET);
+            frame(NAME_SORTED_SET, 2);
             writeSeqAsArray(clojure.lang.RT.seq(x), ((java.util.Set) x).size());
             return;
         }
         if (x instanceof clojure.lang.PersistentQueue) {
-            head(TAG, TAG_GENERIC_OBJ);
-            head(ARRAY, 2);
-            writeString(NAME_QUEUE);
+            frame(NAME_QUEUE, 2);
             writeSeqAsArray(clojure.lang.RT.seq(x), ((java.util.Collection) x).size());
             return;
         }
@@ -3589,6 +3667,9 @@ public final class Writer {
         // written four more times, and the first attempt missed exactly this
         // one -- plain Clojure maps never reached the instrumented method, so
         // every map came back unindexed while the named method looked correct.
+        if (c != clojure.lang.PersistentVector.class && c != clojure.lang.PersistentArrayMap.class
+                && c != clojure.lang.PersistentHashMap.class && c != clojure.lang.PersistentHashSet.class)
+            requireNaturalOrder(x);
         if (x instanceof Map) { writeMapValue((Map) x); return; }
         if (x instanceof Set) {
             Set s = (Set) x;
@@ -3605,7 +3686,7 @@ public final class Writer {
             try {
                 if (canonical) { writeSetCanonical(s); return; }
                 head(TAG, TAG_SET);
-                writeArrayOf(s, s.size());
+                writeArrayOf(s, s.size(), true);
             } finally { idxSuspend--; }
             return;
         }
@@ -3616,9 +3697,7 @@ public final class Writer {
             // also a List is marked -- a head written for something that then
             // turns out unencodable would leave a half-written frame.
             if (seqs && x instanceof clojure.lang.ISeq) {
-                head(TAG, TAG_GENERIC_OBJ);
-                head(ARRAY, 2);
-                writeString(NAME_SEQ);
+                frame(NAME_SEQ, 2);
             }
             if (shapes && !canonical) {
                 Object[] shape = unionShape(l);
@@ -3665,7 +3744,7 @@ public final class Writer {
         }
         if (x instanceof java.util.Collection) {
             java.util.Collection col = (java.util.Collection) x;
-            writeArrayOf(col, col.size());
+            writeArrayOf(col, col.size(), false);
             return;
         }
         // A fallback turns "one bad field kills the document" into "one bad
