@@ -659,13 +659,13 @@
             rerouting to tag 1 would trade the interop bug for a precision one,
             since tag 1 as a float cannot carry nanoseconds at these epochs."
     (are [v] (thrown-with-msg? clojure.lang.ExceptionInfo #"outside 0000-9999"
-                               (boring/encode v o))
+                               (boring/encode v (assoc o :instants false)))
       (java.time.Instant/parse "+12013-03-21T20:04:00Z")
       (java.time.Instant/parse "-0001-03-21T20:04:00Z")
       (java.time.LocalDate/parse "+12013-03-21")
       (java.time.LocalDate/parse "-0001-03-21")))
   (testing "and the ordinary range is untouched"
-    (are [v] (= v (boring/decode (boring/encode v o) (assoc o :instant-type :instant)))
+    (are [v] (= v (boring/decode (boring/encode v (assoc o :instants false)) (assoc o :instant-type :instant)))
       (java.time.Instant/parse "2013-03-21T20:04:00Z")
       (java.time.Instant/parse "0001-01-01T00:00:00Z")
       (java.time.Instant/parse "9999-12-31T23:59:59Z"))))

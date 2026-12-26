@@ -2058,6 +2058,19 @@
                           "boring: clojure/char must wrap exactly one character"
                           {:tag 27}))
                    (frame-fallback nm argument))
+               "java/instant"
+               ;; No type here holds nanoseconds, so it keeps its frame unless
+               ;; `:instant-type` says what to make of the milliseconds.
+               (let [l (list-marker-content argument "java/instant")
+                     [s n] l
+                     whole? #(or (js/Number.isInteger %) (= "bigint" (goog/typeOf %)))]
+                 (when-not (and (== 2 (count l)) (whole? s) (whole? n) (<= 0 n 999999999)
+                                (<= (js/BigInt "-31557014167219200") s (js/BigInt "31556889864403199")))
+                   (err :boring/bad-tag-content
+                        "boring: java/instant must wrap [epoch-seconds nanos]" {:tag 27}))
+                 (if-let [f (.-instantFn r)]
+                   (f (+ (* 1000 (js/Number s)) (js/Math.floor (/ (js/Number n) 1000000))))
+                   (frame-fallback nm l)))
                ;; ClojureScript has no typed arrays for these and no Throwable
                ;; hierarchy. The arrays go through `frame-fallback` for the
                ;; reason above; the two exception markers do NOT, because

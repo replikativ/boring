@@ -117,6 +117,7 @@ public final class Writer {
     private static final String NAME_KEYWORD    = "clojure/keyword";
     private static final String NAME_SYMBOL     = "clojure/symbol";
     private static final String NAME_PERIOD     = "java/period";
+    private static final String NAME_INSTANT    = "java/instant";
 
     /**
      * Array types RFC 8746 does not cover. Its typed arrays are NUMERIC only,
@@ -338,6 +339,13 @@ public final class Writer {
      * and with a different hasch content address.
      */
     public boolean seqs = false;
+
+    /**
+     * Write a java.time.Instant as tag 27 {@code ["java/instant", [seconds,
+     * nanos]]}. Tag 0, the other form, is read as a java.util.Date, which
+     * drops what is below a millisecond. Off here, as {@link #seqs} is.
+     */
+    public boolean instants = false;
 
     /**
      * Encode-side nesting cap. The reader has had one since §10j; the writer had
@@ -2493,6 +2501,13 @@ public final class Writer {
         return s;
     }
 
+    private void writeInstantFrame(java.time.Instant t) {
+        frame(NAME_INSTANT, 3);
+        head(ARRAY, 2);
+        writeLong(t.getEpochSecond());
+        writeLong(t.getNano());
+    }
+
     void writeInstant(java.time.Instant t) {
         String s = rfc3339(java.time.format.DateTimeFormatter.ISO_INSTANT.format(t),
                            TAG_DATETIME);
@@ -2845,6 +2860,7 @@ public final class Writer {
         scratch.registry = this.registry;
         scratch.legacyCanonicalOrder = this.legacyCanonicalOrder;
         scratch.seqs = this.seqs;
+        scratch.instants = this.instants;
         scratch.permitReservedSimpleValues = this.permitReservedSimpleValues;
         scratch.inclMetadata = this.inclMetadata;
         scratch.maxDepth = this.maxDepth;
@@ -3490,7 +3506,11 @@ public final class Writer {
         if (c == short[].class)  { writeShortArray((short[]) x); return; }
 
         if (c == java.util.UUID.class) { writeUUID((java.util.UUID) x); return; }
-        if (c == java.time.Instant.class) { writeInstant((java.time.Instant) x); return; }
+        if (c == java.time.Instant.class) {
+            if (instants) writeInstantFrame((java.time.Instant) x);
+            else writeInstant((java.time.Instant) x);
+            return;
+        }
         if (c == java.util.Date.class) {
             writeInstant(java.time.Instant.ofEpochMilli(((java.util.Date) x).getTime()));
             return;

@@ -43,11 +43,14 @@
 ;; sequence simply IS an array. Without it `'(count ?v)` decoded as
 ;; `[count ?v]`: equal under `=`, but not `seq?`, and with a different hasch
 ;; content address -- so a value did not survive its own round trip.
+;;
+;; `:instants` -- the same choice for `java.time.Instant`: tag 27 `java/instant`,
+;; or the standard tag 0, which every reader knows and which decodes as a `Date`.
 (def profile-defaults
   {:clojure   {:stringref true  :float-policy :preserve-width :canonical false
-               :canonical-order :rfc8949 :seqs true}
+               :canonical-order :rfc8949 :seqs true :instants true}
    :interop   {:stringref false :float-policy :preserve-width :canonical false
-               :shapes false :canonical-order :rfc8949 :seqs false}
+               :shapes false :canonical-order :rfc8949 :seqs false :instants false}
    ;; :archival differs from :interop in exactly one bit -- sorted map keys --
    ;; and from :canonical in exactly one -- float width. That is not an accident:
    ;; determinism and type identity are separate axes, and RFC 8949's
@@ -59,9 +62,9 @@
    ;; dumps actually need could not be said. It does NOT claim RFC deterministic
    ;; conformance -- that name belongs to :canonical alone.
    :archival  {:stringref false :float-policy :preserve-width :canonical true
-               :shapes false :canonical-order :rfc8949 :seqs true}
+               :shapes false :canonical-order :rfc8949 :seqs true :instants true}
    :canonical {:stringref false :float-policy :shortest       :canonical true
-               :shapes false :canonical-order :rfc8949 :seqs false}
+               :shapes false :canonical-order :rfc8949 :seqs false :instants false}
    ;; clj-cbor's length-first key order (RFC 7049 3.9), as its own profile
    ;; rather than a knob on :canonical.
    ;;
@@ -72,7 +75,7 @@
    ;; not appear in the profile name produce a mismatch nobody can see. Naming
    ;; it makes the choice impossible to make by accident.
    :canonical-rfc7049 {:stringref false :float-policy :shortest :canonical true
-                       :shapes false :canonical-order :rfc7049 :seqs false}})
+                       :shapes false :canonical-order :rfc7049 :seqs false :instants false}})
 
 ;; Keys a profile DEFINES. Passing a conflicting value asks for two
 ;; incompatible things at once, and the previous behaviour was to silently
@@ -90,14 +93,14 @@
 ;; :interop, where either width is legal CBOR that every reader understands.
 (def profile-locked
   {:clojure           #{:canonical :canonical-order}
-   :interop           #{:canonical :canonical-order :stringref :shapes :seqs}
+   :interop           #{:canonical :canonical-order :stringref :shapes :seqs :instants}
    ;; Everything is locked, as under :canonical: both bits are what the profile
    ;; MEANS. `:float-policy :shortest` here would just be :canonical spelled
    ;; oddly, and `:canonical false` would just be :interop -- two more ways to
    ;; say things that already have names.
-   :archival          #{:canonical :canonical-order :stringref :shapes :float-policy :seqs}
-   :canonical         #{:canonical :canonical-order :stringref :shapes :float-policy :seqs}
-   :canonical-rfc7049 #{:canonical :canonical-order :stringref :shapes :float-policy :seqs}})
+   :archival          #{:canonical :canonical-order :stringref :shapes :float-policy :seqs :instants}
+   :canonical         #{:canonical :canonical-order :stringref :shapes :float-policy :seqs :instants}
+   :canonical-rfc7049 #{:canonical :canonical-order :stringref :shapes :float-policy :seqs :instants}})
 
 ;; RESOLUTION IS IDEMPOTENT, and it is marked rather than inferred.
 ;;
@@ -324,6 +327,7 @@
    :stringref                    {:pred boolish? :want "true or false"}
    :shapes                       {:pred boolish? :want "true or false"}
    :seqs                         {:pred boolish? :want "true or false"}
+   :instants                     {:pred boolish? :want "true or false"}
    :incl-metadata?               {:pred boolish? :want "true or false"}
    :permit-reserved-simple-values {:pred boolish? :want "true or false"}
    :tolerate-unknown-tags        {:pred boolish? :want "true or false"}

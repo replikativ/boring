@@ -46,8 +46,6 @@
 ;; fixtures, which is exactly where subtle codec bugs hide.
 ;;
 ;; Excluded deliberately, with reasons:
-;;   Instant              decodes as Date under the default :instant-type
-;;                        (pinned by boring.fixtures/known-type-collapses)
 ;;   Integer/Short/Byte   widen to Long, so `=` still holds but they add nothing
 
 (def gen-tagged
@@ -55,6 +53,8 @@
    [#?@(:clj
         [(gen/fmap (fn [[a b]] (java.util.UUID. a b))
                    (gen/tuple gen/large-integer gen/large-integer))
+         ;; whole milliseconds: the canonical profiles write tag 0, read as a Date
+         (gen/fmap #(java.time.Instant/ofEpochMilli (long %)) (gen/choose -1e12 1e12))
           ;; java.util.Date has millisecond resolution; keep well inside the
           ;; range where Date.from cannot overflow.
          (gen/fmap #(java.util.Date. (long %)) (gen/choose -1e12 1e12))

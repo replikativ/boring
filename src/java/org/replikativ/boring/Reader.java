@@ -1787,6 +1787,7 @@ public final class Reader {
             case "java/string-array":
             case "java/object-array":
             case "java/period":
+            case "java/instant":
                 return true;
             default:
                 return false;
@@ -3444,6 +3445,20 @@ public final class Reader {
                         case "java/object-array": {
                             java.util.List l2 = listMarkerContent(argument, "java/object-array");
                             return l2.toArray();
+                        }
+                        case "java/instant": {
+                            java.util.List l2 = listMarkerContent(argument, "java/instant");
+                            if (l2.size() == 2 && l2.get(0) instanceof Long && l2.get(1) instanceof Long) {
+                                long s = (Long) l2.get(0), nanos = (Long) l2.get(1);
+                                if (s >= java.time.Instant.MIN.getEpochSecond()
+                                        && s <= java.time.Instant.MAX.getEpochSecond()
+                                        && nanos >= 0 && nanos < 1000000000L) {
+                                    java.time.Instant t = java.time.Instant.ofEpochSecond(s, nanos);
+                                    return instantFn == null ? t : instantFn.invoke(t.toEpochMilli());
+                                }
+                            }
+                            throw Err.of("bad-tag-content",
+                                "boring: java/instant must wrap [epoch-seconds nanos]", "tag", 27L);
                         }
                         case "java/period": {
                             String ps = stringContent(argument, 27);

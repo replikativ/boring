@@ -75,6 +75,7 @@ CBOR has no tag for, under names carrying the same **slash**:
 | `clojure/char` | a 1-character string | `(= \a "a")` is **false** in Clojure |
 | `clojure/keyword`, `clojure/symbol` | `[namespace, name]`, both text, the namespace or null | an identifier whose text would split elsewhere, as `(keyword "http://a.org" "b")`; all others are tag 39 |
 | `java/period` | an ISO-8601 string, e.g. `"P1Y1M1D"` | a *date* amount; RFC 9581's tag 1002 carries *seconds* |
+| `java/instant` | `[epoch-seconds, nanoseconds]`, the second 0 to 999999999 | a `java.time.Instant`; tag 0 is read as a `java.util.Date`, which stops at milliseconds. Written by the default profile, not by `:interop` |
 | `boring/index` | `[stride, containers, counts, slots, sorted, (stringrefs,) data-end]` — **six or seven elements** | a file's offset index. Pure metadata — **ignoring it is always correct** |
 
 The prefix names the runtime that owns the type. These names are **frozen** —
