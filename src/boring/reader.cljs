@@ -80,15 +80,28 @@
                  ^:mutable onUnknownRecord
                  ^:mutable registry])
 
-(defn reader
+(defn- plain-bytes
+  "`bs` as a plain `Uint8Array` over the same memory. The `.slice` of a subclass
+  need not copy: that of a Node `Buffer` is a view, so a typed array made from its
+  `.buffer` held the start of the input, and a byte string shared its memory."
   [^js/Uint8Array bs]
+  (if (identical? js/Uint8Array (.-constructor bs))
+    bs
+    (js/Uint8Array. (.-buffer bs) (.-byteOffset bs) (.-byteLength bs))))
+
+(defn- reader* [^js/Uint8Array bs]
   (Reader. bs (js/DataView. (.-buffer bs) (.-byteOffset bs) (.-byteLength bs))
            0 #js [] #js [] false (js/Map.) 0 1024 true nil true true 0 0
            :fallback nil))
 
-(defn reset! [^Reader r ^js/Uint8Array bs]
-  (set! (.-buf r) bs)
-  (set! (.-dv r) (js/DataView. (.-buffer bs) (.-byteOffset bs) (.-byteLength bs)))
+(defn reader
+  [^js/Uint8Array bs]
+  (reader* (plain-bytes bs)))
+
+(defn reset! [^Reader r ^js/Uint8Array input]
+  (let [bs (plain-bytes input)]
+    (set! (.-buf r) bs)
+    (set! (.-dv r) (js/DataView. (.-buffer bs) (.-byteOffset bs) (.-byteLength bs))))
   (set! (.-pos r) 0)
   (set! (.-depth r) 0)
   (set! (.-items r) 0)
