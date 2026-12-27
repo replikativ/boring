@@ -58,6 +58,13 @@ here.
 
 ### Fixed
 
+- **Arrays read from a Node `Buffer` were wrong.** The `.slice` of a `Buffer` is
+  a view, and the reader took it for a copy. So `decode` returned an
+  `Int16Array`, `Int32Array`, `BigInt64Array`, `Float32Array` or `Float64Array`
+  with other elements than were written, taken from the start of the input's
+  memory, and no error. Byte strings were right, but `Buffer`s sharing the
+  input's memory. The bytes written were always correct. A `Uint8Array`, and so a
+  browser, was not affected.
 - **What `encode` accepts, `decode` returns.** These were written and came back
   changed, or could not be read at all:
   - A keyword or symbol with a slash in its namespace, or in the name of one

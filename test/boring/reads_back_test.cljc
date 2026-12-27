@@ -137,3 +137,27 @@
           v [(str/join (repeat n "a")) (str/join (repeat n "é")) (vec (range n)) (set (range n))
              (zipmap (range n) (range n)) words (vec (rseq words)) (keyword (str "k" (str/join (repeat n "a"))))]]
       (is (= v (boring/decode (boring/encode v opts) opts)) (str n opts)))))
+
+;; -------------------------------------------------------------- a Node Buffer
+
+#?(:cljs
+   (deftest a-buffer-reads-like-the-bytes-it-holds
+     (when (exists? js/Buffer)
+       (let [arrays [(js/Float32Array. #js [1.0 -2.5]) (js/Float64Array. #js [1.0 0.1])
+                     (js/Int16Array. #js [1 -2]) (js/Int32Array. #js [1 -2])
+                     (js/BigInt64Array. #js [(js/BigInt 1) (js/BigInt -2)])
+                     (js/Uint8Array. #js [1 254])]
+             buffer #(js/Buffer.from %)
+             items  #(mapv str (array-seq %))]
+         (doseq [a arrays
+                 [how decode] {"decode"      boring/decode
+                               "a reader"    #(boring/decode-with (boring/reader (js/Uint8Array. 0)) %)
+                               "decode-seq"  #(first (boring/decode-seq %))}]
+           (let [[_ back] (decode (buffer (boring/encode ["before" a])))]
+             (is (identical? (.-constructor a) (.-constructor back)) how)
+             (is (= (items a) (items back)) how)))
+         (testing "what was read does not change with the buffer"
+           (let [b    (buffer (boring/encode (js/Uint8Array. #js [1 2 3])))
+                 back (boring/decode b)]
+             (.fill b 0)
+             (is (= ["1" "2" "3"] (items back)))))))))
