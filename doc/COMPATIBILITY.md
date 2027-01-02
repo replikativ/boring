@@ -403,7 +403,8 @@ round trips:
   selected under the default profile; it is not exclusive to `:canonical`.
 - An integral JS number encodes as an integer. A JVM `Double` such as
   `1.0` encodes as a float, even under `:canonical`. Re-encoding across
-  platforms can therefore change signed bytes.
+  platforms can therefore change signed bytes. `boring.data/float64` marks a
+  number that is to be written as a float on both.
 - `:archival` preserves float width but does not remove those host-level
   differences.
 

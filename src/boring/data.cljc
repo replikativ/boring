@@ -283,6 +283,31 @@
 ;; They re-encode to tags 4 and 30, so a value written on either platform reads
 ;; back correctly on the other.
 
+;; ---------------------------------------------------------------------------
+;; A float from a platform that has one number type.
+
+#?(:cljs
+   (deftype Float64 [x]
+     IEquiv
+     (-equiv [_ other] (and (instance? Float64 other) (= x (.-x ^Float64 other))))
+     IHash
+     (-hash [_] (hash x))
+     IPrintWithWriter
+     (-pr-writer [_ writer _] (-write writer (str "#<Float64 " x ">")))))
+
+(defn float64
+  "`x`, to be encoded as a float whatever its value. JavaScript cannot tell 1.0
+   from 1, so an integral number is encoded as an integer there, and the JVM reads
+   a `Long` where it would have written a `Double`. Use this for a number that is
+   known to be a double. It gives the bytes the JVM writes for `(double x)`.
+
+   For writing only: in ClojureScript it is a wrapper, and reading gives a number."
+  [x]
+  #?(:clj  (double x)
+     :cljs (if (number? x)
+             (Float64. x)
+             (throw (ex-info "boring: float64 needs a number" {:type :boring/unsupported-type :value x})))))
+
 (defrecord Decimal [exponent mantissa])
 
 (defn decimal
