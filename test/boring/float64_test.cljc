@@ -3,7 +3,8 @@
   (:require #?(:clj  [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [boring.core :as boring]
-            [boring.data :as data]))
+            [boring.data :as data]
+            [boring.verify :as verify]))
 
 (defn- hex [bs]
   (apply str (map #(let [b (bit-and % 0xff)]
@@ -20,5 +21,11 @@
   (testing "inside other values, and equal to one of the same number"
     (is (= "82f93c0001" (hex (boring/encode [(data/float64 1) 1] {:stringref false :float-policy :shortest}))))
     (is (= (data/float64 1) (data/float64 1))))
+  (testing "and verified"
+    (let [bs (boring/encode [(data/float64 1)])
+          refused? #(= :boring/verification-failed
+                       (try (verify/verify! bs %) nil (catch #?(:clj Exception :cljs :default) e (:type (ex-data e)))))]
+      (is (not (refused? [(data/float64 1)])))
+      (is (refused? [(data/float64 2)]))))
   #?(:cljs (is (= :boring/unsupported-type
                   (try (data/float64 "1") nil (catch :default e (:type (ex-data e))))))))
