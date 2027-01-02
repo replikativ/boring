@@ -11,6 +11,9 @@ here.
 
 ### Added
 
+- **`boring.data/float64`** marks a number to be written as a float. JavaScript
+  has one number type and writes 1.0 as the integer 1; a caller that knows the
+  value is a double now gets the bytes the JVM writes.
 - **`boring.verify/verify!`** checks right after `encode` that the bytes hold
   the value, for a writer that keeps the only copy. It decodes them without the
   read handlers and compares the result with the value; a custom type is

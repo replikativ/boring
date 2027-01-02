@@ -917,6 +917,10 @@
       (write-int! w x)
       (if (.-preserveWidth w) (write-f64! w x) (write-shortest-float! w x)))
 
+    (instance? data/Float64 x)
+    (let [x (.-x ^data/Float64 x)]
+      (if (.-preserveWidth w) (write-f64! w x) (write-shortest-float! w x)))
+
     (string? x) (write-string! w x)
     (keyword? x) (if-let [s (ident-string w x)]
                    (write-ident! w s)

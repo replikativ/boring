@@ -73,6 +73,7 @@
     (identical? a b) true
     (or (string? a) (keyword? a) (symbol? a) (boolean? a) (nil? a)) (= a b)
     (number? a) (same-number? a b)
+    #?@(:cljs [(instance? data/Float64 a) (same-number? (.-x ^data/Float64 a) b)])
     :else
     (if-let [[tag content] (payload registry a)]
       (same-tagged? ctx tag content b)

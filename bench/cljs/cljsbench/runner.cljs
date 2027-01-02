@@ -13,6 +13,7 @@
             [boring.conformance-test]
             [boring.generative-test]
             [boring.golden-test]
+            [boring.float64-test]
             [boring.handler-failure-test]
             [boring.option-matrix-test]
             [boring.reserved-tag-test]
@@ -51,6 +52,7 @@
                'boring.reads-back-test
                'boring.verify-test
                'boring.conformance-test 'boring.generative-test 'boring.golden-test
+               'boring.float64-test
                'boring.handler-failure-test
                'boring.option-matrix-test 'boring.reserved-tag-test
                'boring.skip-parity-test
